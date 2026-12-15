@@ -908,10 +908,10 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             ring3_started = true;
             initRing3Proof();
         }
-        // Yields 3..7 are the five pilots' final success syscalls;
+        // Yields 3..8 are the six pilots' final success syscalls;
         // require all contained terminations too so an early trap in
         // any pilot cannot satisfy this gate.
-        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 7 and ring3_pilots.allDone()) {
+        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 8 and ring3_pilots.allDone()) {
             ring3_logged = true;
             serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
         }

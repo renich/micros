@@ -91,13 +91,13 @@ pub fn build(b: *std.Build) void {
     const pkgd_ring3_mod = b.createModule(.{
         .root_source_file = b.path("src/userland/pkgd/ring3_main.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const libmicros_mod = b.createModule(.{
         .root_source_file = b.path("src/libmicros/libmicros.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     pkgd_ring3_mod.addImport("libmicros", libmicros_mod);
@@ -119,13 +119,13 @@ pub fn build(b: *std.Build) void {
     const p2pd_ring3_mod = b.createModule(.{
         .root_source_file = b.path("src/userland/p2pd/ring3_main.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const libmicros_mod_p2pd = b.createModule(.{
         .root_source_file = b.path("src/libmicros/libmicros.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     p2pd_ring3_mod.addImport("libmicros", libmicros_mod_p2pd);
@@ -142,19 +142,19 @@ pub fn build(b: *std.Build) void {
     const storaged_ring3_mod = b.createModule(.{
         .root_source_file = b.path("src/userland/storaged/ring3_main.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const libmicros_mod_storaged = b.createModule(.{
         .root_source_file = b.path("src/libmicros/libmicros.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const chunk_mod = b.createModule(.{
         .root_source_file = b.path("src/kernel/storage/chunk.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     storaged_ring3_mod.addImport("libmicros", libmicros_mod_storaged);
@@ -172,13 +172,13 @@ pub fn build(b: *std.Build) void {
     const netd_ring3_mod = b.createModule(.{
         .root_source_file = b.path("src/userland/netd/ring3_main.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const libmicros_mod_netd = b.createModule(.{
         .root_source_file = b.path("src/libmicros/libmicros.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     netd_ring3_mod.addImport("libmicros", libmicros_mod_netd);
@@ -186,7 +186,7 @@ pub fn build(b: *std.Build) void {
         const pkt_mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/kernel/net/{s}.zig", .{name})),
             .target = ring3_target,
-            .optimize = optimize,
+            .optimize = .ReleaseSmall,
             .pic = true,
         });
         netd_ring3_mod.addImport(name, pkt_mod);
@@ -204,13 +204,13 @@ pub fn build(b: *std.Build) void {
     const aid_ring3_mod = b.createModule(.{
         .root_source_file = b.path("src/userland/aid/ring3_main.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     const libmicros_mod_aid = b.createModule(.{
         .root_source_file = b.path("src/libmicros/libmicros.zig"),
         .target = ring3_target,
-        .optimize = optimize,
+        .optimize = .ReleaseSmall,
         .pic = true,
     });
     aid_ring3_mod.addImport("libmicros", libmicros_mod_aid);
@@ -218,7 +218,7 @@ pub fn build(b: *std.Build) void {
         const ai_mod = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/kernel/ai/{s}.zig", .{name})),
             .target = ring3_target,
-            .optimize = optimize,
+            .optimize = .ReleaseSmall,
             .pic = true,
         });
         aid_ring3_mod.addImport(name, ai_mod);
@@ -231,6 +231,43 @@ pub fn build(b: *std.Build) void {
     });
     aid_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(aid_ring3_exe);
+
+    // Ring-3 gopd pilot (same link discipline; pure font/hypertree).
+    const gopd_ring3_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/gopd/ring3_main.zig"),
+        .target = ring3_target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    const libmicros_mod_gopd = b.createModule(.{
+        .root_source_file = b.path("src/libmicros/libmicros.zig"),
+        .target = ring3_target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    const font_mod = b.createModule(.{
+        .root_source_file = b.path("src/kernel/font.zig"),
+        .target = ring3_target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    const hypertree_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/gopd/hypertree.zig"),
+        .target = ring3_target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    gopd_ring3_mod.addImport("libmicros", libmicros_mod_gopd);
+    gopd_ring3_mod.addImport("font", font_mod);
+    gopd_ring3_mod.addImport("hypertree", hypertree_mod);
+    gopd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
+    gopd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    const gopd_ring3_exe = b.addExecutable(.{
+        .name = "gopd-ring3",
+        .root_module = gopd_ring3_mod,
+    });
+    gopd_ring3_exe.image_base = 0x600000000000;
+    b.installArtifact(gopd_ring3_exe);
 
     // Stage 1 UEFI Bootloader (boot.efi)
     const uefi_target = b.resolveTargetQuery(.{
@@ -259,6 +296,9 @@ pub fn build(b: *std.Build) void {
     });
     boot_mod.addAnonymousImport("aid_ring3_elf", .{
         .root_source_file = aid_ring3_exe.getEmittedBin(),
+    });
+    boot_mod.addAnonymousImport("gopd_ring3_elf", .{
+        .root_source_file = gopd_ring3_exe.getEmittedBin(),
     });
     const boot_exe = b.addExecutable(.{
         .name = "boot",
@@ -294,6 +334,9 @@ pub fn build(b: *std.Build) void {
     });
     kernel_mod.addAnonymousImport("aid_ring3_elf", .{
         .root_source_file = aid_ring3_exe.getEmittedBin(),
+    });
+    kernel_mod.addAnonymousImport("gopd_ring3_elf", .{
+        .root_source_file = gopd_ring3_exe.getEmittedBin(),
     });
     const kernel_exe = b.addExecutable(.{
         .name = "kernel",
@@ -391,6 +434,9 @@ pub fn build(b: *std.Build) void {
     });
     kernel_test_mod.addAnonymousImport("aid_ring3_elf", .{
         .root_source_file = aid_ring3_exe.getEmittedBin(),
+    });
+    kernel_test_mod.addAnonymousImport("gopd_ring3_elf", .{
+        .root_source_file = gopd_ring3_exe.getEmittedBin(),
     });
     const kernel_test = b.addTest(.{
         .root_module = kernel_test_mod,

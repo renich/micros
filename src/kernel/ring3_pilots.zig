@@ -14,12 +14,14 @@ const p2pd_ring3_elf = @embedFile("p2pd_ring3_elf");
 const storaged_ring3_elf = @embedFile("storaged_ring3_elf");
 const netd_ring3_elf = @embedFile("netd_ring3_elf");
 const aid_ring3_elf = @embedFile("aid_ring3_elf");
+const gopd_ring3_elf = @embedFile("gopd_ring3_elf");
 
 var pkgd_id: ?u32 = null;
 var p2pd_id: ?u32 = null;
 var storaged_id: ?u32 = null;
 var netd_id: ?u32 = null;
 var aid_id: ?u32 = null;
+var gopd_id: ?u32 = null;
 
 fn actorDone(id: ?u32) bool {
     const aid = id orelse return false;
@@ -34,7 +36,8 @@ fn actorDone(id: ?u32) bool {
 
 pub fn allDone() bool {
     return actorDone(pkgd_id) and actorDone(p2pd_id) and
-        actorDone(storaged_id) and actorDone(netd_id) and actorDone(aid_id);
+        actorDone(storaged_id) and actorDone(netd_id) and
+        actorDone(aid_id) and actorDone(gopd_id);
 }
 
 fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
@@ -66,6 +69,8 @@ pub fn spawnAll(alloc: std.mem.Allocator) void {
     netd_id = spawnPilot("netd-ring3", netd_ring3_elf, alloc);
     if (netd_id == null) return;
     aid_id = spawnPilot("aid-ring3", aid_ring3_elf, alloc);
+    if (aid_id == null) return;
+    gopd_id = spawnPilot("gopd-ring3", gopd_ring3_elf, alloc);
 }
 
 /// Drain the genesis supervisor inbox (bounded per call for WCET).

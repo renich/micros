@@ -166,9 +166,9 @@ Execution follows the Milestone 42 roadmap in order: pkgd pilot
 CR3 segregation, LSTAR dispatch, the CAS ELF loader, and the
 userland ``libmicros`` runtime. Each step keeps ``make check``
 green. The ``libmicros`` runtime, capability-gated IPC syscalls,
-and Ring-3 pilot ELFs for pkgd, p2pd, storaged, netd, and aid have landed under this
-sequence; the remaining pilot, the six daemon excisions into
-Ring-3 processes, and the 4,665 retained-LOC ratchet remain open,
+and Ring-3 pilot ELFs for all six subsystems have landed under this
+sequence; the six daemon excisions into Ring-3 processes and the
+4,665 retained-LOC ratchet remain open,
 so ``SPEC-TECH-AGENT-001`` stays FAIL until they land. This specification change is spec-first by decision: it
 introduces no code movement and no new architectural edges, so the
 import baseline does not change here.
