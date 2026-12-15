@@ -876,8 +876,10 @@ fn broadcastP2pBeacon() usize {
 
 const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
 const p2pd_ring3_elf = @embedFile("p2pd_ring3_elf");
+const storaged_ring3_elf = @embedFile("storaged_ring3_elf");
 var pkgd_ring3_id: ?u32 = null;
 var p2pd_ring3_id: ?u32 = null;
+var storaged_ring3_id: ?u32 = null;
 
 fn ring3ActorDone(id: ?u32) bool {
     const aid = id orelse return false;
@@ -895,6 +897,10 @@ fn pkgdRing3Done() bool {
 
 fn p2pdRing3Done() bool {
     return ring3ActorDone(p2pd_ring3_id);
+}
+
+fn storagedRing3Done() bool {
+    return ring3ActorDone(storaged_ring3_id);
 }
 
 fn initRing3Proof() void {
@@ -916,24 +922,28 @@ fn initRing3Proof() void {
     serial.writeString("[kernel] Ring-3 ELF actor spawned id=");
     serial.writeDec(id);
     serial.writeString("\n");
-    pkgd_ring3_id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "pkgd-ring3", pkgd_ring3_elf) catch |err| {
-        serial.writeString("[kernel] Ring-3 pkgd spawn failed: ");
+    pkgd_ring3_id = spawnRing3Pilot("pkgd-ring3", pkgd_ring3_elf);
+    if (pkgd_ring3_id == null) return;
+    p2pd_ring3_id = spawnRing3Pilot("p2pd-ring3", p2pd_ring3_elf);
+    if (p2pd_ring3_id == null) return;
+    storaged_ring3_id = spawnRing3Pilot("storaged-ring3", storaged_ring3_elf);
+}
+
+fn spawnRing3Pilot(name: []const u8, elf: []const u8) ?u32 {
+    const pid = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, name, elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
+        serial.writeString(name);
+        serial.writeString(": ");
         serial.writeString(@errorName(err));
         serial.writeString("\n");
-        return;
+        return null;
     };
-    serial.writeString("[kernel] Ring-3 pkgd actor spawned id=");
-    serial.writeDec(pkgd_ring3_id.?);
+    serial.writeString("[kernel] Ring-3 ");
+    serial.writeString(name);
+    serial.writeString(" actor spawned id=");
+    serial.writeDec(pid);
     serial.writeString("\n");
-    p2pd_ring3_id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "p2pd-ring3", p2pd_ring3_elf) catch |err| {
-        serial.writeString("[kernel] Ring-3 p2pd spawn failed: ");
-        serial.writeString(@errorName(err));
-        serial.writeString("\n");
-        return;
-    };
-    serial.writeString("[kernel] Ring-3 p2pd actor spawned id=");
-    serial.writeDec(p2pd_ring3_id.?);
-    serial.writeString("\n");
+    return pid;
 }
 
 fn drainGenesisIpc() void {
@@ -959,10 +969,10 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             ring3_started = true;
             initRing3Proof();
         }
-        // Yields 3 and 4 are pkgd's and p2pd's final success syscalls;
-        // require both contained terminations too so an early trap in
-        // either pilot cannot satisfy this gate.
-        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 4 and pkgdRing3Done() and p2pdRing3Done()) {
+        // Yields 3, 4, and 5 are pkgd's, p2pd's, and storaged's final
+        // success syscalls; require all contained terminations too so
+        // an early trap in any pilot cannot satisfy this gate.
+        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 5 and pkgdRing3Done() and p2pdRing3Done() and storagedRing3Done()) {
             ring3_logged = true;
             serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
         }
