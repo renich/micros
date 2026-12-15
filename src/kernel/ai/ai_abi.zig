@@ -12,6 +12,9 @@ const cap_mod = @import("../cap/capability.zig");
 const actor_mod = @import("../actor.zig");
 const serial = @import("../serial.zig");
 const aid_mod = @import("../../userland/aid/aid.zig");
+const ring_mod = @import("../ipc/ring.zig");
+const tls_stream_mod = @import("../net/tls_stream.zig");
+const net_abi_mod = @import("../net/net_abi.zig");
 
 pub const AiContext = struct {
     ai_inference_fn: ?*const fn (prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize = null,
@@ -26,6 +29,49 @@ pub const AiContext = struct {
     supervisor: *actor_mod.Actor = undefined,
     check_auth_fn: ?*const fn (cap_type: cap_mod.CapType, rights: u16) bool = null,
 };
+
+var owned_daemon: ?aid_mod.AiDaemon = null;
+var owned_tls_adapter: tls_stream_mod.TcpStreamAdapter = undefined;
+var owned_req_ring = ring_mod.SpscRingBuffer.init();
+var owned_resp_ring = ring_mod.SpscRingBuffer.init();
+
+pub fn initDaemon(allocator: std.mem.Allocator, cfg: ai_mod.provider.ProviderConfig) void {
+    const ipc_cap = cap_mod.Capability{
+        .cap_type = .ipc_ring,
+        .rights = cap_mod.Rights.ALL,
+        .object_id = 1,
+        .data_addr = @intFromPtr(&owned_req_ring),
+        .data_size = @sizeOf(ring_mod.SpscRingBuffer),
+    };
+    owned_daemon = aid_mod.AiDaemon.init(allocator, cfg, net_abi_mod.getOwnedDaemon(), ipc_cap);
+    const daemon = &(owned_daemon orelse return);
+    daemon.setRings(&owned_req_ring, &owned_resp_ring);
+    if (net_abi_mod.getStack()) |st| {
+        owned_tls_adapter.init(st);
+        daemon.setTlsAdapter(&owned_tls_adapter);
+    }
+}
+
+pub fn deinitDaemon() void {
+    owned_daemon = null;
+}
+
+pub fn getOwnedDaemon() ?*aid_mod.AiDaemon {
+    if (owned_daemon) |*daemon| return daemon;
+    return null;
+}
+
+pub fn processClientIpc() usize {
+    var daemon = &(owned_daemon orelse return 0);
+    return daemon.processClientIpc();
+}
+
+pub fn dispatchPrompt(prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize {
+    if (owned_daemon) |*daemon| {
+        return daemon.dispatchPrompt(prompt_ptr[0..prompt_len], out_ptr[0..out_len]);
+    }
+    return ai_mod.mock.generateResponse(prompt_ptr[0..prompt_len], out_ptr[0..out_len]) catch 0;
+}
 
 var active_ai_ctx: ?*AiContext = null;
 var ai_prompt_resp_buf: [16384]u8 = undefined;
@@ -100,4 +146,29 @@ pub fn nativeSysAiToolCall(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     };
     const duped = try vm.gcAllocator().dupe(u8, ai_tool_res_buf[0..len]);
     return Value{ .string = duped };
+}
+
+test "ai abi daemon ownership fails closed offline" {
+    defer deinitDaemon();
+
+    try std.testing.expectEqual(@as(?*aid_mod.AiDaemon, null), getOwnedDaemon());
+    try std.testing.expectEqual(@as(usize, 0), processClientIpc());
+
+    const cfg = ai_mod.provider.ProviderConfig{
+        .provider_type = ai_mod.provider.parseProviderType("mock"),
+        .endpoint = "",
+        .port = 0,
+        .use_tls = false,
+        .model = "",
+        .api_key = "",
+        .thinking_level = "",
+    };
+    initDaemon(std.testing.allocator, cfg);
+    try std.testing.expect(getOwnedDaemon() != null);
+    try std.testing.expectEqual(@as(usize, 0), processClientIpc());
+
+    var out_buf: [4096]u8 = undefined;
+    const prompt = "hello";
+    const written = dispatchPrompt(prompt.ptr, prompt.len, &out_buf, out_buf.len);
+    try std.testing.expect(written > 0);
 }

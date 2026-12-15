@@ -48,7 +48,6 @@ const catalog_root_mod = @import("storage/catalog_root.zig");
 const net_mod = @import("net.zig");
 const spki_mod = @import("net/spki.zig");
 const ai_mod = @import("ai.zig");
-const aid_mod = @import("../userland/aid/aid.zig");
 const gopd_mod = @import("../userland/gopd/gopd.zig");
 const compositor_mod = @import("compositor.zig");
 const config = @import("config");
@@ -73,11 +72,7 @@ var global_pointer: ?compositor_mod.PointerState = null;
 var global_supervisor: ?supervisor_mod.Supervisor = null;
 var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
-var global_tls_adapter: net_mod.tls_stream.TcpStreamAdapter = undefined;
-var global_aid: ?aid_mod.AiDaemon = null;
 var global_gopd: ?gopd_mod.GopDaemon = null;
-var global_ai_req_ring = ipc_mod.SpscRingBuffer.init();
-var global_ai_resp_ring = ipc_mod.SpscRingBuffer.init();
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
 var global_sched: ?*fiber_mod.Scheduler = null;
 var global_virtio_blk: ?virtio_blk_mod.VirtioBlkDevice = null;
@@ -257,15 +252,7 @@ fn initAiDaemon(allocator: std.mem.Allocator) void {
         .api_key = config.ai_api_key,
         .thinking_level = config.ai_thinking_level,
     };
-    const ipc_cap = cap_mod.Capability{ .cap_type = .ipc_ring, .rights = cap_mod.Rights.ALL, .object_id = 1, .data_addr = @intFromPtr(&global_ai_req_ring), .data_size = @sizeOf(ipc_mod.SpscRingBuffer) };
-    global_aid = aid_mod.AiDaemon.init(allocator, ai_cfg, abi_mod.net_abi.getOwnedDaemon(), ipc_cap);
-    if (global_aid) |*aid_inst| {
-        aid_inst.setRings(&global_ai_req_ring, &global_ai_resp_ring);
-        if (abi_mod.net_abi.getStack()) |st| {
-            global_tls_adapter.init(st);
-            aid_inst.setTlsAdapter(&global_tls_adapter);
-        }
-    }
+    abi_mod.ai_abi.initDaemon(allocator, ai_cfg);
     if (ptype == .mock) {
         serial.writeStatusOk("aid ", "Resident AI daemon active (mock mode)");
     } else {
@@ -309,13 +296,6 @@ fn initUserlandServices(allocator: std.mem.Allocator) void {
     initAiDaemon(allocator);
     initP2pDaemon(allocator);
     initPackageDaemon();
-}
-
-fn aiInferenceBridge(prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize {
-    if (global_aid) |*aid_inst| {
-        return aid_inst.dispatchPrompt(prompt_ptr[0..prompt_len], out_ptr[0..out_len]);
-    }
-    return ai_mod.mock.generateResponse(prompt_ptr[0..prompt_len], out_ptr[0..out_len]) catch 0;
 }
 
 fn onFiberContextSwitch(maybe_fib: ?*fiber_mod.Fiber) void {
@@ -768,7 +748,7 @@ fn createAbiContext(genesis: *actor_mod.Actor, ipc_ring: *ipc_mod.RingBuffer) ab
         .wm = if (global_wm != null) &global_wm.? else null,
         .canvas = if (global_canvas != null) &global_canvas.? else null,
         .pointer = if (global_pointer != null) &global_pointer.? else null,
-        .ai_inference_fn = aiInferenceBridge,
+        .ai_inference_fn = abi_mod.ai_abi.dispatchPrompt,
         .spawn_code_fn = spawnActorFromCode,
         .cas_put_fn = casPutBridge,
         .cas_get_fn = casGetBridge,
@@ -906,7 +886,7 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             last_beacon_cycles = current_cycles;
             work += broadcastP2pBeacon();
         }
-        if (global_aid) |*aid| work += aid.processClientIpc();
+        work += abi_mod.ai_abi.processClientIpc();
         work += abi_mod.storage_abi.processClientIpc();
         if (global_gopd) |*gopd| {
             if (!gopd.canvas.damage.isEmpty()) {
