@@ -14,6 +14,8 @@ pub const SyscallNumber = enum(u64) {
     cap_revoke = 7,
     mem_map = 8,
     mem_unmap = 9,
+    ipc_send = 12,
+    ipc_recv = 13,
     yield_cpu = 14,
     frame_info = 15,
     reboot = 17,
@@ -62,6 +64,18 @@ pub fn capGrant(target_actor: u64, cap_handle: u64) i64 {
 
 pub fn capRevoke(cap_handle: u64) i64 {
     return raw(.cap_revoke, cap_handle, 0, 0, 0, 0);
+}
+
+/// Send a payload (max 48 bytes, the kernel frame capacity) to an actor.
+/// Returns the byte count sent, or a negative errno-style code.
+pub fn ipcSend(dest_actor: u64, payload: []const u8) i64 {
+    return raw(.ipc_send, dest_actor, @intFromPtr(payload.ptr), @intCast(payload.len), 0, 0);
+}
+
+/// Receive the next queued payload into `buf`. Returns bytes copied,
+/// or -1 when the caller's inbox is empty.
+pub fn ipcRecv(buf: []u8) i64 {
+    return raw(.ipc_recv, @intFromPtr(buf.ptr), @intCast(buf.len), 0, 0, 0);
 }
 
 pub fn frameInfo(frame_idx: u64) i64 {
@@ -253,6 +267,8 @@ test "syscall numbers mirror the kernel ABI" {
     try std.testing.expectEqual(@as(u64, 1), @intFromEnum(SyscallNumber.actor_count));
     try std.testing.expectEqual(@as(u64, 6), @intFromEnum(SyscallNumber.cap_grant));
     try std.testing.expectEqual(@as(u64, 8), @intFromEnum(SyscallNumber.mem_map));
+    try std.testing.expectEqual(@as(u64, 12), @intFromEnum(SyscallNumber.ipc_send));
+    try std.testing.expectEqual(@as(u64, 13), @intFromEnum(SyscallNumber.ipc_recv));
     try std.testing.expectEqual(@as(u64, 14), @intFromEnum(SyscallNumber.yield_cpu));
     try std.testing.expectEqual(@as(u64, 15), @intFromEnum(SyscallNumber.frame_info));
     try std.testing.expectEqual(@as(u64, 17), @intFromEnum(SyscallNumber.reboot));

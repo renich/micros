@@ -10,6 +10,7 @@ const cap_mod = @import("../../cap/capability.zig");
 const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
 const vmm = @import("../../mem/vmm.zig");
+pub const ipc_mod = @import("../../ipc/ring.zig");
 const smp = @import("../../sched/smp.zig");
 const gdt = @import("gdt.zig");
 
@@ -55,6 +56,11 @@ pub var cpu_control_blocks: [smp.MAX_CORES]CpuControlBlock = [_]CpuControlBlock{
 var syscall_stacks: [smp.MAX_CORES][16384]u8 align(4096) = undefined;
 pub var kernel_allocator: ?std.mem.Allocator = null;
 pub var ring3_yield_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+pub const MAX_IPC_PAYLOAD: usize = 48;
+var ipc_inboxes: [actor_mod.MAX_ACTORS]?*ipc_mod.MpscRingBuffer =
+    [_]?*ipc_mod.MpscRingBuffer{null} ** actor_mod.MAX_ACTORS;
+var ipc_inbox_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var ipc_sequence: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 pub var frame_info_fn: ?*const fn (usize) ?u64 = null;
 pub var irq_ack_fn: ?*const fn (u8) void = null;
 
@@ -126,6 +132,88 @@ pub fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
     defer releaseActorRef(actor);
     if (actor.id == 0) return true;
     return actor.hasCap(cap_type, rights);
+}
+
+fn lockIpcInboxes() u64 {
+    const flags = if (!builtin.is_test) io.pushfqAndCli() else 0;
+    while (ipc_inbox_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        if (!builtin.is_test) io.pause();
+    }
+    return flags;
+}
+
+fn unlockIpcInboxes(flags: u64) void {
+    ipc_inbox_lock.store(0, .release);
+    if (!builtin.is_test) io.popfq(flags);
+}
+
+fn inboxFor(id: u32) ?*ipc_mod.MpscRingBuffer {
+    if (id >= actor_mod.MAX_ACTORS) return null;
+    const flags = lockIpcInboxes();
+    defer unlockIpcInboxes(flags);
+    if (ipc_inboxes[id]) |existing| return existing;
+    const alloc = kernel_allocator orelse return null;
+    const created = ipc_mod.MpscRingBuffer.init(alloc, ipc_mod.DEFAULT_RING_CAPACITY) catch return null;
+    ipc_inboxes[id] = created;
+    return created;
+}
+
+/// Kernel-side drain of an actor inbox (supervisor mailbox in v1).
+/// Returns false when the inbox is missing or empty. Inboxes are
+/// created lazily on first send and intentionally leaked on actor
+/// termination until a revocation-cleanup strike reclaims them.
+pub fn popActorIpc(id: u32, frame: *ipc_mod.MessageFrame) bool {
+    if (id >= actor_mod.MAX_ACTORS) return false;
+    const flags = lockIpcInboxes();
+    const inbox = ipc_inboxes[id];
+    unlockIpcInboxes(flags);
+    const found = inbox orelse return false;
+    const popped = found.pop() orelse return false;
+    frame.* = popped;
+    return true;
+}
+
+fn handleIpcSend(dest_id: u64, buf_ptr: u64, len: u64) i64 {
+    if (!checkCallerAuthority(.actor_control, Rights.WRITE)) return -1;
+    if (len == 0 or len > MAX_IPC_PAYLOAD) return -3;
+    if (dest_id >= actor_mod.MAX_ACTORS) return -3;
+    const USERLAND_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+    if (buf_ptr >= USERLAND_MAX or len > USERLAND_MAX - buf_ptr) return -3;
+    const caller = getCallerActor() orelse return -1;
+    defer releaseActorRef(caller);
+    if (caller.page_table_base != 0 and
+        !vmm.rangeIsUserAccessible(caller.page_table_base, buf_ptr, len)) return -3;
+    const n_len: usize = @intCast(len);
+    var payload: [MAX_IPC_PAYLOAD]u8 = undefined;
+    const user_slice: []const u8 = @as([*]const u8, @ptrFromInt(buf_ptr))[0..n_len];
+    @memcpy(payload[0..n_len], user_slice);
+    const reg = actor_mod.active_registry orelse return -2;
+    const dest: u32 = @intCast(dest_id);
+    const dest_actor = reg.get(dest) orelse return -2;
+    defer dest_actor.release();
+    const inbox = inboxFor(dest) orelse return -2;
+    const seq = ipc_sequence.fetchAdd(1, .monotonic) +% 1;
+    const frame = ipc_mod.MessageFrame.init(.user_data, seq, payload[0..n_len]);
+    if (!inbox.push(frame)) return -4;
+    return @intCast(len);
+}
+
+fn handleIpcRecv(buf_ptr: u64, buf_len: u64) i64 {
+    const caller = getCallerActor() orelse return -1;
+    defer releaseActorRef(caller);
+    if (buf_len == 0) return -3;
+    const want: usize = @intCast(@min(buf_len, @as(u64, MAX_IPC_PAYLOAD)));
+    const USERLAND_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+    if (buf_ptr >= USERLAND_MAX or buf_len > USERLAND_MAX - buf_ptr) return -3;
+    if (caller.page_table_base != 0 and
+        !vmm.rangeIsUserAccessible(caller.page_table_base, buf_ptr, want)) return -3;
+    var frame: ipc_mod.MessageFrame = undefined;
+    if (!popActorIpc(caller.id, &frame)) return -1;
+    const have: usize = @min(frame.payload_len, MAX_IPC_PAYLOAD);
+    const n = @min(want, have);
+    const user_dst: []u8 = @as([*]u8, @ptrFromInt(buf_ptr))[0..n];
+    @memcpy(user_dst, frame.payload[0..n]);
+    return @intCast(n);
 }
 
 pub fn initCore(core_id: u32) void {
@@ -373,6 +461,8 @@ pub export fn kernelSyscallDispatch(
         .cap_revoke => handleCapRevoke(a1),
         .mem_map => handleMemMap(a1, a2, a3),
         .mem_unmap => handleMemUnmap(a1),
+        .ipc_send => handleIpcSend(a1, a2, a3),
+        .ipc_recv => handleIpcRecv(a1, a2),
         .frame_info => handleFrameInfo(a1),
         .irq_ack => handleIrqAck(a1),
         .reboot => blk: {
@@ -417,9 +507,62 @@ test "syscall dispatch: invalid and unimplemented numbers return -1" {
 
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(0, 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(@intFromEnum(SyscallNumber.actor_wait), 0, 0, 0, 0, 0));
-    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(@intFromEnum(SyscallNumber.ipc_send), 0, 0, 0, 0, 0));
+    // ipc_send is implemented; a zero-length payload fails validation.
+    try std.testing.expectEqual(@as(i64, -3), kernelSyscallDispatch(@intFromEnum(SyscallNumber.ipc_send), 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(std.math.maxInt(u64), 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(1 << 52, 0, 0, 0, 0, 0));
+}
+
+test "ipc send/recv loopback roundtrip" {
+    const allocator = std.testing.allocator;
+    var registry = actor_mod.ActorRegistry.init();
+    setRegistry(&registry);
+    setAllocator(allocator);
+    setActorId(0);
+    defer {
+        if (ipc_inboxes[0]) |ib| {
+            ib.deinit(allocator);
+            ipc_inboxes[0] = null;
+        }
+        actor_mod.active_registry = null;
+        kernel_allocator = null;
+    }
+
+    const genesis = try registry.spawn(allocator, 0, "genesis", 16, 0);
+    defer registry.terminate(allocator, genesis.id) catch {};
+
+    var msg: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
+    const sent = kernelSyscallDispatch(
+        @intFromEnum(SyscallNumber.ipc_send),
+        0,
+        @intFromPtr(&msg),
+        5,
+        0,
+        0,
+    );
+    try std.testing.expectEqual(@as(i64, 5), sent);
+
+    var buf: [48]u8 = undefined;
+    const got = kernelSyscallDispatch(
+        @intFromEnum(SyscallNumber.ipc_recv),
+        @intFromPtr(&buf),
+        48,
+        0,
+        0,
+        0,
+    );
+    try std.testing.expectEqual(@as(i64, 5), got);
+    try std.testing.expectEqualSlices(u8, "hello", buf[0..5]);
+
+    const empty_again = kernelSyscallDispatch(
+        @intFromEnum(SyscallNumber.ipc_recv),
+        @intFromPtr(&buf),
+        48,
+        0,
+        0,
+        0,
+    );
+    try std.testing.expectEqual(@as(i64, -1), empty_again);
 }
 
 test "syscall dispatch: genesis actor has root authority" {

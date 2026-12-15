@@ -115,6 +115,29 @@ pub fn build(b: *std.Build) void {
     pkgd_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(pkgd_ring3_exe);
 
+    // Ring-3 p2pd pilot (same link discipline as pkgd-ring3).
+    const p2pd_ring3_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/p2pd/ring3_main.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    const libmicros_mod_p2pd = b.createModule(.{
+        .root_source_file = b.path("src/libmicros/libmicros.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    p2pd_ring3_mod.addImport("libmicros", libmicros_mod_p2pd);
+    p2pd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
+    p2pd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    const p2pd_ring3_exe = b.addExecutable(.{
+        .name = "p2pd-ring3",
+        .root_module = p2pd_ring3_mod,
+    });
+    p2pd_ring3_exe.image_base = 0x600000000000;
+    b.installArtifact(p2pd_ring3_exe);
+
     // Stage 1 UEFI Bootloader (boot.efi)
     const uefi_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -130,6 +153,9 @@ pub fn build(b: *std.Build) void {
     boot_mod.addOptions("config", kernel_options);
     boot_mod.addAnonymousImport("pkgd_ring3_elf", .{
         .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
+    boot_mod.addAnonymousImport("p2pd_ring3_elf", .{
+        .root_source_file = p2pd_ring3_exe.getEmittedBin(),
     });
     const boot_exe = b.addExecutable(.{
         .name = "boot",
@@ -153,6 +179,9 @@ pub fn build(b: *std.Build) void {
     kernel_mod.addOptions("config", kernel_options);
     kernel_mod.addAnonymousImport("pkgd_ring3_elf", .{
         .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
+    kernel_mod.addAnonymousImport("p2pd_ring3_elf", .{
+        .root_source_file = p2pd_ring3_exe.getEmittedBin(),
     });
     const kernel_exe = b.addExecutable(.{
         .name = "kernel",
@@ -238,6 +267,9 @@ pub fn build(b: *std.Build) void {
     kernel_test_mod.addOptions("config", kernel_options);
     kernel_test_mod.addAnonymousImport("pkgd_ring3_elf", .{
         .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
+    kernel_test_mod.addAnonymousImport("p2pd_ring3_elf", .{
+        .root_source_file = p2pd_ring3_exe.getEmittedBin(),
     });
     const kernel_test = b.addTest(.{
         .root_module = kernel_test_mod,

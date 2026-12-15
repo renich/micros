@@ -875,16 +875,26 @@ fn broadcastP2pBeacon() usize {
 }
 
 const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
+const p2pd_ring3_elf = @embedFile("p2pd_ring3_elf");
 var pkgd_ring3_id: ?u32 = null;
+var p2pd_ring3_id: ?u32 = null;
 
-fn pkgdRing3Done() bool {
-    const id = pkgd_ring3_id orelse return false;
+fn ring3ActorDone(id: ?u32) bool {
+    const aid = id orelse return false;
     // Termination clears the registry slot and frees the Actor, so a
     // missing slot after a successful spawn means the actor finished
     // (contained exit). A live slot in faulted state also counts.
-    const act = global_registry.get(id) orelse return true;
+    const act = global_registry.get(aid) orelse return true;
     defer act.release();
     return act.state == .faulted or act.state == .terminated;
+}
+
+fn pkgdRing3Done() bool {
+    return ring3ActorDone(pkgd_ring3_id);
+}
+
+fn p2pdRing3Done() bool {
+    return ring3ActorDone(p2pd_ring3_id);
 }
 
 fn initRing3Proof() void {
@@ -915,6 +925,27 @@ fn initRing3Proof() void {
     serial.writeString("[kernel] Ring-3 pkgd actor spawned id=");
     serial.writeDec(pkgd_ring3_id.?);
     serial.writeString("\n");
+    p2pd_ring3_id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "p2pd-ring3", p2pd_ring3_elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 p2pd spawn failed: ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return;
+    };
+    serial.writeString("[kernel] Ring-3 p2pd actor spawned id=");
+    serial.writeDec(p2pd_ring3_id.?);
+    serial.writeString("\n");
+}
+
+fn drainGenesisIpc() void {
+    var frame: syscall.ipc_mod.MessageFrame = undefined;
+    var drained: usize = 0;
+    while (drained < 8 and syscall.popActorIpc(actor_mod.GENESIS_ACTOR_ID, &frame)) {
+        drained += 1;
+        const n: usize = @min(frame.payload_len, frame.payload.len);
+        serial.writeString("[kernel] IPC genesis inbox: ");
+        serial.writeString(frame.payload[0..n]);
+        serial.writeString("\n");
+    }
 }
 
 fn serviceWorker(ctx: ?*anyopaque) void {
@@ -928,12 +959,14 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             ring3_started = true;
             initRing3Proof();
         }
-        // Yield 3 is pkgd's final success syscall; require its contained
-        // termination too so an early trap cannot satisfy this gate.
-        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 3 and pkgdRing3Done()) {
+        // Yields 3 and 4 are pkgd's and p2pd's final success syscalls;
+        // require both contained terminations too so an early trap in
+        // either pilot cannot satisfy this gate.
+        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 4 and pkgdRing3Done() and p2pdRing3Done()) {
             ring3_logged = true;
             serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
         }
+        drainGenesisIpc();
         work += abi_mod.net_abi.poll();
         const current_cycles = io.rdtsc();
         if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {

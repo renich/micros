@@ -70,6 +70,7 @@ export fn micros_main() callconv(.c) void {
     sched.run();
     if (ctx.heartbeat_rounds != 3) lm.exitNow();
     if (lm.actorCount() < 1) lm.exitNow();
+    if (lm.ipcSend(0, "PKD3IPC!") != 8) lm.exitNow();
     _ = lm.yieldCpu();
     lm.exitNow();
 }

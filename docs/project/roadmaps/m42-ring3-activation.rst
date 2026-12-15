@@ -119,20 +119,28 @@ stub, and its trailing ``ud2`` is contained by the supervisor trap. The
 ``make check`` (``test-uefi``). An adversarial review hardened the
 boundary afterward: huge-page splitters, cloned-identity isolation,
 syscall flag/register hygiene, ELF validation, and Ring-3 teardown.
-Step 4 pilot landed: ``src/libmicros/libmicros.zig`` is the Ring-3
-runtime (syscall wrappers, bounded bump arena, cooperative fiber
-scheduler over the SysV context switch), and the pkgd pilot now runs
-as a real Ring-3 ELF actor on it — registering a signed package
-header (Ed25519 sign and verify in Ring 3), round-robining with a
-heartbeat task, then exiting under supervisor containment. The boot
-sentinel now requires pkgd's final yield syscall plus its contained
-termination, so the gate cannot pass on the proof actor alone.
-Remaining for full Step 4 acceptance: excising the six in-kernel
-daemon instantiations into Ring-3 processes, userland drivers
-holding device tokens, and the retained-LOC ratchet to 4,665 (the
-retained subset is unchanged by this strike; kernel growth is pilot
-glue only). Ring 3 runs with local interrupts masked (no async
-delivery yet; XMM state is not preserved across preemption).
+Step 4 pilots landed for pkgd and p2pd: ``src/libmicros/libmicros.zig``
+is the Ring-3 runtime (syscall wrappers, bounded bump arena,
+cooperative fiber scheduler over the SysV context switch). The pkgd
+pilot runs as a real Ring-3 ELF actor on it — registering a signed
+package header (Ed25519 sign and verify in Ring 3), round-robining
+with a heartbeat task, then exiting under supervisor containment.
+The p2pd pilot likewise proves node identity derivation, beacon
+roundtrip, and peer-table invariants in Ring 3. Capability-gated
+``ipc_send``/``ipc_recv`` syscalls (48-byte frames over per-actor
+MPSC inboxes) now give Ring-3 daemons a transport; both pilots
+report to the genesis supervisor inbox, drained by the service
+worker. The boot sentinel requires both pilots' final yield
+syscalls plus their contained terminations, so the gate cannot pass
+on the proof actor alone. Remaining for full Step 4 acceptance:
+pilots for storaged, netd, aid, and gopd; removing the six in-kernel
+daemon instantiations behind IPC bridges; userland drivers holding
+device tokens; and the retained-LOC ratchet to 4,665 (retained
+subset measures ~8,874 LOC today versus the 8,691 baseline; kernel
+total 27,346 versus 25,280 — growth is hardening and pilot glue,
+not yet offset by excision). Ring 3 runs with local interrupts
+masked (no async delivery yet; XMM state is not preserved across
+preemption).
 
 Measurement Appendix (Checker-Verified 2026-09-29)
 ---------------------------------------------------

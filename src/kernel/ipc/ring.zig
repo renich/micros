@@ -14,6 +14,7 @@ pub const MessageType = enum(u16) {
     net_packet = 0x0006,
     ai_request = 0x0007,
     ai_response = 0x0008,
+    user_data = 0x0009,
 };
 
 pub const MessageFrame = extern struct {
