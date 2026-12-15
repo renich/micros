@@ -8,11 +8,30 @@ const pmm = @import("pmm.zig");
 pub const PAGE_PRESENT: u64 = 1 << 0;
 pub const PAGE_WRITABLE: u64 = 1 << 1;
 pub const PAGE_USER: u64 = 1 << 2;
+pub const PAGE_ACCESSED: u64 = 1 << 5;
+pub const PAGE_DIRTY: u64 = 1 << 6;
 pub const PAGE_HUGE: u64 = 1 << 7;
+pub const PAGE_GLOBAL: u64 = 1 << 8;
 pub const PAGE_ANON: u64 = 1 << 9;
 pub const PAGE_MMIO: u64 = 1 << 10;
 pub const PAGE_PINNED: u64 = 1 << 11;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
+
+/// Physical-address field masks for huge leaves. On huge entries bit 12 is
+/// PAT, so the field ends at bit 30 (1 GiB PDPTE) or bit 21 (2 MiB PDE);
+/// PHYS_MASK would fold the PAT bit into the address.
+const PHYS_MASK_1G: u64 = 0x000F_FFFF_C000_0000;
+const PHYS_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
+/// Flags safe to carry onto a non-leaf (intermediate) entry: x86_64 ANDs
+/// U/S and R/W and ORs NX across all levels, so leaf NX/Global/Acc/Dirty
+/// bits must never land on intermediate entries.
+fn intermediateFlags(src: u64) u64 {
+    return PAGE_PRESENT | PAGE_WRITABLE | (src & PAGE_USER);
+}
+/// Leaf bits that survive a huge-page split: permission and PAT bits only.
+/// Software bits (ANON/MMIO/PINNED) and reserved field bits never carry.
+const LEAF_FLAG_ALLOWLIST: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
+    PAGE_ACCESSED | PAGE_DIRTY | PAGE_GLOBAL | PAGE_NO_EXECUTE | (1 << 12);
 
 pub const PageTable = extern struct {
     entries: [512]u64,
@@ -57,12 +76,13 @@ fn splitHugePdptEntry(pml4_phys: u64, virt: u64) bool {
     const pdpt: *PageTable = @ptrFromInt((pml4e & PHYS_MASK) + hhdm_base);
     const pdpte = &pdpt.entries[(virt >> 30) & 0x1FF];
     if ((pdpte.* & PAGE_PRESENT) == 0 or (pdpte.* & PAGE_HUGE) == 0) return true;
-    const base = pdpte.* & PHYS_MASK;
+    const base = pdpte.* & PHYS_MASK_1G;
     const pd_phys = pmm.allocPage() orelse return false;
     const pd: *PageTable = @ptrFromInt(pd_phys + hhdm_base);
-    const keep = pdpte.* & ~PHYS_MASK & ~PAGE_HUGE & ~PAGE_ANON;
-    for (0..512) |i| pd.entries[i] = (base + i * 0x4000_0000) | keep;
-    pdpte.* = pd_phys | keep;
+    // 512 2 MiB leaves stepping 2 MiB, PAGE_HUGE set on every leaf.
+    const leaf_keep = (pdpte.* & LEAF_FLAG_ALLOWLIST) | PAGE_HUGE;
+    for (0..512) |i| pd.entries[i] = (base + i * 0x20_0000) | leaf_keep;
+    pdpte.* = pd_phys | intermediateFlags(pdpte.*);
     invalidateTlb(virt);
     return true;
 }
@@ -81,20 +101,32 @@ fn splitHugePdEntry(pml4_phys: u64, virt: u64) bool {
     const pd: *PageTable = @ptrFromInt((pdpte2 & PHYS_MASK) + hhdm_base);
     const pde = &pd.entries[(virt >> 21) & 0x1FF];
     if ((pde.* & PAGE_PRESENT) == 0 or (pde.* & PAGE_HUGE) == 0) return true;
-    const base = pde.* & PHYS_MASK;
+    const base = pde.* & PHYS_MASK_2M;
     const pt_phys = pmm.allocPage() orelse return false;
     const pt: *PageTable = @ptrFromInt(pt_phys + hhdm_base);
-    const keep = pde.* & ~PHYS_MASK & ~PAGE_HUGE & ~PAGE_ANON;
-    for (0..512) |i| pt.entries[i] = (base + i * 0x20_0000) | keep;
-    pde.* = pt_phys | keep;
+    // 512 4 KiB leaves stepping 4 KiB; PAGE_HUGE excluded by allowlist.
+    const leaf_keep = pde.* & LEAF_FLAG_ALLOWLIST;
+    for (0..512) |i| pt.entries[i] = (base + i * 0x1000) | leaf_keep;
+    pde.* = pt_phys | intermediateFlags(pde.*);
     invalidateTlb(virt);
     return true;
+}
+
+/// Split any huge leaf covering `virt` down to a 4 KiB PT, so callers can
+/// inspect or replace the exact 4 KiB leaf. False only on OOM.
+pub fn splitHugePages(pml4_phys: u64, virt: u64) bool {
+    if (!splitHugePdptEntry(pml4_phys, virt)) return false;
+    return splitHugePdEntry(pml4_phys, virt);
 }
 
 pub fn mapPage(pml4_phys: u64, virt: u64, phys: u64, flags: u64) bool {
     if (!splitHugePdptEntry(pml4_phys, virt)) return false;
     if (!splitHugePdEntry(pml4_phys, virt)) return false;
-    const eff_flags = if ((flags & PAGE_MMIO) != 0) (flags & ~PAGE_ANON) else flags;
+    // Defense in depth: never let caller-supplied bits reach the leaf
+    // outside the named software/hardware flag set (no phys-field bits).
+    const allowed = flags & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_ANON |
+        PAGE_MMIO | PAGE_PINNED | PAGE_GLOBAL | PAGE_NO_EXECUTE);
+    const eff_flags = if ((allowed & PAGE_MMIO) != 0) (allowed & ~PAGE_ANON) else allowed;
     const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
 
     const pdpt = getOrCreateSubtable(pml4, (virt >> 39) & 0x1FF, eff_flags) orelse return false;
@@ -170,6 +202,15 @@ pub fn unmapExtent(virt: u64, size: usize) bool {
     return all_unmapped;
 }
 
+/// Synthesize the 4 KiB leaf a huge entry represents for `virt`: clean
+/// physical base plus in-page offset, permission bits only (PAT bit 12
+/// excluded so it cannot fold into the offset low bits).
+fn hugeLeafEntry(entry: u64, phys_mask: u64, virt: u64, offset_mask: u64) u64 {
+    const phys = (entry & phys_mask) | (virt & offset_mask);
+    const flags = entry & LEAF_FLAG_ALLOWLIST & ~@as(u64, 1 << 12);
+    return phys | flags;
+}
+
 pub fn pageTableEntry(pml4_phys: u64, virt: u64) u64 {
     const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
     const pml4e = pml4.entries[(virt >> 39) & 0x1FF];
@@ -177,11 +218,11 @@ pub fn pageTableEntry(pml4_phys: u64, virt: u64) u64 {
     const pdpt: *PageTable = @ptrFromInt((pml4e & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     const pdpte = pdpt.entries[(virt >> 30) & 0x1FF];
     if ((pdpte & PAGE_PRESENT) == 0) return 0;
-    if ((pdpte & PAGE_HUGE) != 0) return pdpte | (virt & 0x3FFF_FFFF);
+    if ((pdpte & PAGE_HUGE) != 0) return hugeLeafEntry(pdpte, PHYS_MASK_1G, virt, 0x3FFF_FFFF);
     const pd: *PageTable = @ptrFromInt((pdpte & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     const pde = pd.entries[(virt >> 21) & 0x1FF];
     if ((pde & PAGE_PRESENT) == 0) return 0;
-    if ((pde & PAGE_HUGE) != 0) return pde;
+    if ((pde & PAGE_HUGE) != 0) return hugeLeafEntry(pde, PHYS_MASK_2M, virt, 0x1F_FFFF);
     const pt: *PageTable = @ptrFromInt((pde & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     return pt.entries[(virt >> 12) & 0x1FF];
 }
@@ -192,17 +233,55 @@ pub fn pageTableEntry(pml4_phys: u64, virt: u64) u64 {
 pub fn allowUserAccess(pml4_phys: u64, virt: u64) bool {
     const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
     const pml4e = &pml4.entries[(virt >> 39) & 0x1FF];
-    if ((pml4e.* & PAGE_PRESENT) == 0) return false;
-    pml4e.* |= PAGE_USER;
-    const pdpt: *PageTable = @ptrFromInt((pml4e.* & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    if ((pml4e.* & PAGE_PRESENT) == 0 or (pml4e.* & PAGE_HUGE) != 0) return false;
+    pml4e.* = (pml4e.* | PAGE_USER | PAGE_WRITABLE) & ~PAGE_NO_EXECUTE;
+    const pdpt: *PageTable = @ptrFromInt((pml4e.* & PHYS_MASK) + hhdm_base);
     const pdpte = &pdpt.entries[(virt >> 30) & 0x1FF];
-    if ((pdpte.* & PAGE_PRESENT) == 0) return false;
-    pdpte.* |= PAGE_USER;
-    const pd: *PageTable = @ptrFromInt((pdpte.* & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    if ((pdpte.* & PAGE_PRESENT) == 0 or (pdpte.* & PAGE_HUGE) != 0) return false;
+    pdpte.* = (pdpte.* | PAGE_USER | PAGE_WRITABLE) & ~PAGE_NO_EXECUTE;
+    const pd: *PageTable = @ptrFromInt((pdpte.* & PHYS_MASK) + hhdm_base);
     const pde = &pd.entries[(virt >> 21) & 0x1FF];
-    if ((pde.* & PAGE_PRESENT) == 0) return false;
-    pde.* |= PAGE_USER;
+    if ((pde.* & PAGE_PRESENT) == 0 or (pde.* & PAGE_HUGE) != 0) return false;
+    pde.* = (pde.* | PAGE_USER | PAGE_WRITABLE) & ~PAGE_NO_EXECUTE;
+    invalidateTlb(virt);
     return true;
+}
+
+fn entryIsUser(entry: u64) bool {
+    return (entry & PAGE_PRESENT) != 0 and (entry & PAGE_USER) != 0;
+}
+
+/// True only when every level (PML4..leaf) along every page of
+/// [vaddr, vaddr+len) is present with U/S=1. Supervisor mappings cloned
+/// into actor spaces (kernel identity) fail this check even though they
+/// are present and below USERLAND_MAX.
+pub fn rangeIsUserAccessible(pml4_phys: u64, vaddr: u64, len: u64) bool {
+    if (len == 0 or len > (1 << 28)) return false;
+    const end_res = @addWithOverflow(vaddr, len - 1);
+    if (end_res[1] != 0) return false;
+    var page = vaddr & ~@as(u64, 0xFFF);
+    const last = end_res[0] & ~@as(u64, 0xFFF);
+    while (true) {
+        if (!pageIsUser(pml4_phys, page)) return false;
+        if (page == last) return true;
+        page += 4096;
+    }
+}
+
+fn pageIsUser(pml4_phys: u64, virt: u64) bool {
+    const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
+    const pml4e = pml4.entries[(virt >> 39) & 0x1FF];
+    if (!entryIsUser(pml4e) or (pml4e & PAGE_HUGE) != 0) return false;
+    const pdpt: *PageTable = @ptrFromInt((pml4e & PHYS_MASK) + hhdm_base);
+    const pdpte = pdpt.entries[(virt >> 30) & 0x1FF];
+    if (!entryIsUser(pdpte)) return false;
+    if ((pdpte & PAGE_HUGE) != 0) return true;
+    const pd: *PageTable = @ptrFromInt((pdpte & PHYS_MASK) + hhdm_base);
+    const pde = pd.entries[(virt >> 21) & 0x1FF];
+    if (!entryIsUser(pde)) return false;
+    if ((pde & PAGE_HUGE) != 0) return true;
+    const pt: *PageTable = @ptrFromInt((pde & PHYS_MASK) + hhdm_base);
+    return entryIsUser(pt.entries[(virt >> 12) & 0x1FF]);
 }
 
 pub fn protectPage(pml4_phys: u64, virt: u64, prot: usize) bool {
@@ -364,22 +443,39 @@ pub fn switchAddressSpace(pml4_phys: u64) void {
 
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
+fn freeClonedChild(entry: u64, level: u8) void {
+    switch (level) {
+        3 => freePd(entry),
+        2 => freePt(entry),
+        else => {},
+    }
+}
+
 fn cloneTable(src_phys: u64, level: u8) ?u64 {
     const dst_phys = pmm.allocPage() orelse return null;
     const src: *const PageTable = @ptrFromInt(src_phys + hhdm_base);
     const dst: *PageTable = @ptrFromInt(dst_phys + hhdm_base);
-    for (0..512) |i| {
+    var i: usize = 0;
+    while (i < 512) : (i += 1) {
         const entry = src.entries[i];
         if ((entry & PAGE_PRESENT) == 0) {
             dst.entries[i] = 0;
             continue;
         }
+        // Cloned kernel leaves are supervisor-only in the actor space:
+        // strip USER (firmware/U-S leak), ANON (teardown must never free
+        // kernel frames), and GLOBAL (must flush on CR3 switch).
         if (level <= 1 or (entry & PAGE_HUGE) != 0) {
-            dst.entries[i] = entry & ~PAGE_ANON;
+            dst.entries[i] = entry & ~PAGE_ANON & ~PAGE_USER & ~PAGE_GLOBAL;
             continue;
         }
-        const child = cloneTable(entry & PHYS_MASK, level - 1) orelse return null;
-        dst.entries[i] = child | (entry & ~PHYS_MASK & ~PAGE_ANON);
+        const child = cloneTable(entry & PHYS_MASK, level - 1) orelse {
+            // OOM: reclaim every child cloned so far plus this table.
+            for (dst.entries[0..i]) |done| freeClonedChild(done, level);
+            pmm.freePage(dst_phys);
+            return null;
+        };
+        dst.entries[i] = child | intermediateFlags(entry);
     }
     return dst_phys;
 }
@@ -389,11 +485,11 @@ fn cloneLowerKernelMappings(kernel_pml4: *const PageTable, actor_pml4: *PageTabl
         const entry = kernel_pml4.entries[i];
         if ((entry & PAGE_PRESENT) == 0) continue;
         if ((entry & PAGE_HUGE) != 0) {
-            actor_pml4.entries[i] = entry & ~PAGE_ANON;
+            actor_pml4.entries[i] = entry & ~PAGE_ANON & ~PAGE_USER & ~PAGE_GLOBAL;
             continue;
         }
         const child = cloneTable(entry & PHYS_MASK, 3) orelse return false;
-        actor_pml4.entries[i] = child | (entry & ~PHYS_MASK & ~PAGE_ANON);
+        actor_pml4.entries[i] = child | intermediateFlags(entry);
     }
     return true;
 }
@@ -407,7 +503,7 @@ pub fn createActorAddressSpace() ?u64 {
         const kernel_pml4: *const PageTable = @ptrFromInt(kernel_pml4_phys + hhdm_base);
         // Upper half: clone higher-half kernel mappings (Supervisor mode, U/S = 0).
         for (256..512) |i| {
-            actor_pml4.entries[i] = kernel_pml4.entries[i] & ~PAGE_ANON;
+            actor_pml4.entries[i] = kernel_pml4.entries[i] & ~PAGE_ANON & ~PAGE_USER & ~PAGE_GLOBAL;
         }
         // Lower half: the kernel itself runs identity-mapped in the UEFI
         // tables, so deep-copy those subtables (private copies, leaves keep
@@ -619,6 +715,70 @@ test "vmm virtToPhys translates 4-level virtual page address to physical" {
     const phys = virtToPhys(pml4_phys, test_virt);
     try std.testing.expect(phys != null);
     try std.testing.expectEqual(@as(u64, 0x8123), phys.?);
+}
+
+test "vmm hugeLeafEntry strips PAT from synthesized 4KiB leaf" {
+    const src = @as(u64, 0x20_0000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
+        PAGE_HUGE | PAGE_NO_EXECUTE | (1 << 12);
+    const leaf = hugeLeafEntry(src, PHYS_MASK_2M, 0x400000, 0x1F_FFFF);
+    try std.testing.expectEqual(@as(u64, 0x20_0000), leaf & PHYS_MASK);
+    try std.testing.expect((leaf & PAGE_NO_EXECUTE) != 0);
+    try std.testing.expect((leaf & PAGE_USER) != 0);
+    try std.testing.expect((leaf & (1 << 12)) == 0);
+}
+
+test "vmm intermediateFlags never carry leaf NX GLOBAL ACCESSED DIRTY" {
+    const src = PAGE_PRESENT | PAGE_USER | PAGE_NO_EXECUTE | PAGE_GLOBAL |
+        PAGE_ACCESSED | PAGE_DIRTY | PAGE_ANON;
+    try std.testing.expectEqual(@as(u64, PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER), intermediateFlags(src));
+}
+
+test "vmm pageTableEntry synthesizes 2MiB huge leaf address" {
+    var pml4 align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pdpt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pd align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    const saved_hhdm = hhdm_base;
+    defer hhdm_base = saved_hhdm;
+    hhdm_base = 0;
+    pml4.entries[0] = @intFromPtr(&pdpt) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pdpt.entries[0] = @intFromPtr(&pd) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pd.entries[2] = @as(u64, 0x40_0000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_HUGE;
+    const leaf = pageTableEntry(@intFromPtr(&pml4), 0x400000 + 0x2000);
+    try std.testing.expectEqual(@as(u64, 0x402000), leaf & PHYS_MASK);
+    try std.testing.expect((leaf & PAGE_USER) != 0);
+    try std.testing.expect((leaf & PAGE_HUGE) == 0);
+}
+
+test "vmm allowUserAccess rejects huge intermediate entries" {
+    var pml4 align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pdpt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    const saved_hhdm = hhdm_base;
+    defer hhdm_base = saved_hhdm;
+    hhdm_base = 0;
+    pml4.entries[0] = @intFromPtr(&pdpt) | PAGE_PRESENT | PAGE_WRITABLE;
+    pdpt.entries[0] = @as(u64, 0x4000_0000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_HUGE;
+    try std.testing.expect(!allowUserAccess(@intFromPtr(&pml4), 0x400000));
+}
+
+test "vmm rangeIsUserAccessible requires USER at every level" {
+    var pml4 align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pdpt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pd align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    const saved_hhdm = hhdm_base;
+    defer hhdm_base = saved_hhdm;
+    hhdm_base = 0;
+    const root = @intFromPtr(&pml4);
+    pml4.entries[0] = @intFromPtr(&pdpt) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pdpt.entries[0] = @intFromPtr(&pd) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pd.entries[1] = @intFromPtr(&pt) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pt.entries[0] = @as(u64, 0x8000) | PAGE_PRESENT | PAGE_WRITABLE;
+    pt.entries[1] = @as(u64, 0x9000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    try std.testing.expect(!rangeIsUserAccessible(root, 0x200000, 16));
+    pt.entries[0] |= PAGE_USER;
+    try std.testing.expect(rangeIsUserAccessible(root, 0x200000, 4100));
+    pt.entries[1] &= ~PAGE_USER;
+    try std.testing.expect(!rangeIsUserAccessible(root, 0x200000, 8192));
 }
 
 test "vmm protectPage modifies W^X permission flags on leaf PTE" {

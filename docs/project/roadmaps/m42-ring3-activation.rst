@@ -110,15 +110,17 @@ Step 1 (per-actor CR3 tables) pre-existed via
 ``vmm.createActorAddressSpace`` and the context-switch hook. An ELF64
 loader (``src/kernel/elf_loader.zig``) now parses and maps ``PT_LOAD``
 segments with W^X policy into an actor PML4, and ``spawnRing3Actor``
-enters Ring 3 via ``iretq`` from a boot proof actor.
+enters Ring 3 via ``sysretq`` from a boot proof actor.
 
-Open blocker: the first instruction fetch under the actor CR3 faults
-(present user page, protection error) and is contained by the supervisor
-trap. Evidence shows the hook's CR3 load does not persist into the
-thread body (``readCr3`` reads the kernel PML4 there), and a thread-local
-reload does not survive either. Syscall execution from Ring 3 is proven
-as soon as CR3 persistence is fixed. ``libmicros`` runtime support also
-remains future work; daemons still execute as cooperative fibers.
+Ring-3 execution is proven: the boot proof actor runs under its actor
+PML4, executes syscalls 14, 14, and 1 through the standalone asm entry
+stub, and its trailing ``ud2`` is contained by the supervisor trap. The
+``ELF actor executed syscalls in Ring 3`` sentinel is gated by
+``make check`` (``test-uefi``). An adversarial review hardened the
+boundary afterward: huge-page splitters, cloned-identity isolation,
+syscall flag/register hygiene, ELF validation, and Ring-3 teardown.
+``libmicros`` runtime support remains future work; daemons still
+execute as cooperative fibers.
 
 Measurement Appendix (Checker-Verified 2026-09-29)
 ---------------------------------------------------

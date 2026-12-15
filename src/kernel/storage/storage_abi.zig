@@ -30,6 +30,7 @@ pub const STORAGE_IRQ_OBJECT_ID: u32 = 14;
 var owned_daemon: ?storaged_mod.StorageDaemon = null;
 
 pub fn initDaemon(allocator: std.mem.Allocator, dev: ?*block.BlockDevice) !?*cas_mod.CasEngine {
+    if (owned_daemon) |*existing| return existing.cas_engine;
     const storage_cap = cap_mod.Capability{
         .cap_type = .storage_device,
         .rights = Rights.READ | Rights.WRITE,

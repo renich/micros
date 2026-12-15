@@ -13,6 +13,7 @@ const actor_mod = @import("../../actor.zig");
 const apic = @import("apic.zig");
 const smp = @import("../../sched/smp.zig");
 const gdt = @import("gdt.zig");
+const syscall = @import("syscall.zig");
 
 const io = @import("io.zig");
 
@@ -160,17 +161,23 @@ pub fn setPageFaultProbeHook(hook: ?*const fn (cr2: u64, error_code: u64, rip: u
 }
 
 fn redirectToChildTrampoline(frame: *ExceptionStackFrame) void {
+    // A fault from inside a syscall leaves GS swapped; restore it before
+    // the trampoline switches fibers, or the next syscall inverts again.
+    syscall.recoverFromSyscallFault();
     frame.rip = @intFromPtr(&childFaultTrampoline);
     frame.cs = 0x08;
     frame.ss = 0x10;
     const tss_rsp0 = gdt.getTss().rsp0;
     if (tss_rsp0 != 0) {
-        frame.rsp = tss_rsp0;
+        // iretq enters the trampoline with no return address pushed, so
+        // frame.rsp must sit at 16n+8 for the Zig entry alignment.
+        frame.rsp = tss_rsp0 - 8;
     }
     frame.rflags &= ~@as(u64, 0x200);
     const core = smp.global_topology.getCurrentCore();
     core.current_actor_id = 0;
     current_actor_id = 0;
+    syscall.setActorId(0);
 }
 
 fn handleProbePageFault(frame: *ExceptionStackFrame, cr2: u64, rip: u64) bool {
@@ -476,5 +483,6 @@ test "IDT exceptionHandlerZig transitions child actor to faulted in registry" {
 
     try std.testing.expectEqual(actor_mod.ActorState.faulted, child.state);
     try std.testing.expectEqual(@intFromPtr(&childFaultTrampoline), frame.rip);
-    try std.testing.expectEqual(@as(u64, 0xFFFF_8000_0001_0000), frame.rsp);
+    // Trampoline entry alignment: rsp0 top minus 8 (16n+8 at fn entry).
+    try std.testing.expectEqual(@as(u64, 0xFFFF_8000_0001_0000 - 8), frame.rsp);
 }

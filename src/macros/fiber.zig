@@ -219,6 +219,7 @@ pub const Scheduler = struct {
     tail: ?*Fiber,
     next_id: usize,
     on_context_switch: ?*const fn (fib: ?*Fiber) void,
+    on_fiber_terminated: ?*const fn (fib: *Fiber) void = null,
 
     pub fn init(allocator: std.mem.Allocator) Scheduler {
         return Scheduler{
@@ -229,13 +230,19 @@ pub const Scheduler = struct {
             .tail = null,
             .next_id = 1,
             .on_context_switch = null,
+            .on_fiber_terminated = null,
         };
+    }
+
+    fn notifyTerminated(self: *Scheduler, fib: *Fiber) void {
+        if (self.on_fiber_terminated) |hook| hook(fib);
     }
 
     pub fn deinit(self: *Scheduler) void {
         var cur = self.head;
         while (cur) |fib| {
             const next = fib.next;
+            self.notifyTerminated(fib);
             fib.deinit(self.allocator);
             cur = next;
         }
@@ -288,6 +295,7 @@ pub const Scheduler = struct {
     fn dispatchNextFiber(self: *Scheduler) void {
         const fib = self.dequeue() orelse return;
         if (fib.state == .terminated) {
+            self.notifyTerminated(fib);
             fib.deinit(self.allocator);
             return;
         }
@@ -309,6 +317,7 @@ pub const Scheduler = struct {
         if (fib.state == .ready or fib.state == .suspended) {
             self.enqueue(fib);
         } else if (fib.state == .terminated) {
+            self.notifyTerminated(fib);
             fib.deinit(self.allocator);
         }
     }

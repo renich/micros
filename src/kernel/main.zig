@@ -210,7 +210,9 @@ fn printVirtioNetStatus(session: *const probe_ladder_mod.ProbeSession) void {
 }
 
 fn frameInfoBridge(frame_idx: usize) ?u64 {
-    return @as(u64, @intCast(frame_idx)) * 4096;
+    const mul = @mulWithOverflow(@as(u64, @intCast(frame_idx)), @as(u64, 4096));
+    if (mul[1] != 0) return null;
+    return mul[0];
 }
 
 fn irqAckBridge(irq: u8) void {
@@ -847,9 +849,14 @@ pub export fn kmain(boot_info: *const BootInfo) callconv(.c) noreturn {
     serial.writeStatusOk("act ", "Genesis Actor 0 online (cooperative fiber scheduler)");
     logBootToUserspace(boot_start_tsc);
 
+    runScheduler(allocator, genesis, genesis_vm);
+}
+
+fn runScheduler(allocator: std.mem.Allocator, genesis: *actor_mod.Actor, genesis_vm: *vm_mod.VM) noreturn {
     fiber_mod.get_core_id_fn = getCoreIdBridge;
     var sched = fiber_mod.Scheduler.init(allocator);
     sched.on_context_switch = onFiberContextSwitch;
+    sched.on_fiber_terminated = actor_lifecycle.cleanupRing3Fiber;
     global_sched = &sched;
     const genesis_act_ctx = createGenesisContext(allocator, genesis, genesis_vm);
     actor_lifecycle.init(&sched, &global_registry, abi_mod.window_abi.getFramebuffer(), bundleReadBridge);
@@ -870,7 +877,9 @@ fn broadcastP2pBeacon() usize {
 fn initRing3Proof() void {
     const code = [_]u8{ 0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B };
     var elf_buf: [4096]u8 = undefined;
-    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x400000) catch return;
+    // Load address sits far above the UEFI identity RAM window: mapping
+    // over a cloned supervisor leaf is rejected as a collision.
+    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x0000_6000_0000_0000) catch return;
     const id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "ring3proof", elf) catch |err| {
         serial.writeString("[kernel] Ring-3 proof spawn failed: ");
         serial.writeString(@errorName(err));

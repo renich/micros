@@ -32,6 +32,7 @@ var owned_daemon: ?netd_mod.NetDaemon = null;
 pub const DhcpOutcome = enum { offline, bound, link_local };
 
 pub fn initDaemon(allocator: std.mem.Allocator, virt_dev: ?*virtio_net_mod.VirtioNetDevice) void {
+    if (owned_daemon != null) return;
     const net_cap = cap_mod.Capability{
         .cap_type = .network_device,
         .rights = Rights.ALL,

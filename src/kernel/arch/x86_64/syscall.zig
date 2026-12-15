@@ -11,6 +11,7 @@ const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
 const vmm = @import("../../mem/vmm.zig");
 const smp = @import("../../sched/smp.zig");
+const gdt = @import("gdt.zig");
 
 pub const SyscallNumber = enum(u64) {
     actor_count = 1,
@@ -37,7 +38,9 @@ pub const CpuControlBlock = extern struct {
     user_rsp: u64 align(8) = 0,
     kernel_rsp: u64 align(8) = 0,
     current_actor_id: u32 = 0,
-    reserved: u32 = 0,
+    /// Set by the entry stub while GS_BASE points at this block; the IDT
+    /// fault path uses it to un-swap GS after a trap inside a syscall.
+    in_syscall: u32 = 0,
 };
 
 pub var cpu_control_blocks: [smp.MAX_CORES]CpuControlBlock = [_]CpuControlBlock{.{}} ** smp.MAX_CORES;
@@ -73,6 +76,34 @@ pub fn setActorId(id: u32) void {
     cpu_control_blocks[core.core_id].current_actor_id = id;
 }
 
+pub var nx_supported: bool = false;
+
+fn cpuHasNx() bool {
+    var eax: u32 = 0;
+    var ebx: u32 = 0;
+    var ecx: u32 = 0;
+    var edx: u32 = 0;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (@as(u32, 0x8000_0001)),
+    );
+    return (edx & (1 << 20)) != 0;
+}
+
+/// Undo the entry stub's swapgs when a fault escaped from inside a
+/// syscall dispatch. No-op on the normal trap path (in_syscall == 0).
+pub fn recoverFromSyscallFault() void {
+    if (builtin.is_test) return;
+    const core = smp.global_topology.getCurrentCore();
+    const ccb = &cpu_control_blocks[core.core_id];
+    if (ccb.in_syscall == 0) return;
+    ccb.in_syscall = 0;
+    asm volatile ("swapgs");
+}
+
 pub fn getCallerActor() ?*actor_mod.Actor {
     const reg = actor_mod.active_registry orelse return null;
     return reg.get(getCurrentActorId());
@@ -90,26 +121,40 @@ pub fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
 }
 
 pub fn initCore(core_id: u32) void {
+    if (builtin.is_test) return;
     const ccb = &cpu_control_blocks[core_id];
     ccb.kernel_rsp = @intFromPtr(&syscall_stacks[core_id]) + syscall_stacks[core_id].len;
 
-    // 1. Enable SCE (System Call Enable) and NXE (No-Execute Enable) in IA32_EFER.
-    // NXE makes the per-page XD bit authoritative for W^X enforcement.
+    // 1. Enable SCE in IA32_EFER. NXE (bit 11) only when CPUID advertises
+    // NX support; setting it on a CPU without NX raises #GP at boot, and
+    // inventing XD bits without NXE turns them into reserved-bit faults.
+    nx_supported = cpuHasNx();
     const efer = io.rdmsr(io.MSR_EFER);
-    io.wrmsr(io.MSR_EFER, efer | 1 | (@as(u64, 1) << 11));
+    var efer_val = efer | 1;
+    if (nx_supported) efer_val |= @as(u64, 1) << 11;
+    io.wrmsr(io.MSR_EFER, efer_val);
 
-    // 2. Configure IA32_STAR
-    // Bits 48..63: User CS/SS base selector (0x0018 -> User SS 0x20, User CS 0x28)
-    // Bits 32..47: Kernel CS/SS base selector (0x0008 -> Kernel CS 0x08, Kernel SS 0x10)
-    const star_val: u64 = (@as(u64, 0x001B) << 48) | (@as(u64, 0x0008) << 32);
+    // 2. Configure IA32_STAR from the live GDT layout. SYSRET loads
+    // SS = user_base + 8 and CS = user_base + 16, so user_base carries
+    // RPL=3 selector bits: SS = USER_DS|3 (0x23), CS = USER_CS64|3 (0x2B).
+    // SYSCALL loads CS = kernel_base (0x08), SS = kernel_base + 8 (0x10).
+    comptime {
+        std.debug.assert(gdt.KERNEL_DS == gdt.KERNEL_CS + 8);
+        std.debug.assert(gdt.USER_DS == gdt.USER_CS32 + 8);
+        std.debug.assert(gdt.USER_CS64 == gdt.USER_CS32 + 16);
+    }
+    const star_user: u64 = gdt.USER_CS32 | 3;
+    const star_kernel: u64 = gdt.KERNEL_CS;
+    const star_val: u64 = (star_user << 48) | (star_kernel << 32);
     io.wrmsr(io.MSR_STAR, star_val);
 
     // 3. Configure IA32_LSTAR with assembly entry point address
     micros_syscall_dispatch_slot = &kernelSyscallDispatch;
     io.wrmsr(io.MSR_LSTAR, @intFromPtr(&micros_syscall_entry));
 
-    // 4. Configure IA32_SFMASK to mask IF (0x200), TF (0x100), DF (0x400)
-    io.wrmsr(io.MSR_SFMASK, 0x00000700);
+    // 4. SFMASK clears TF(0x100) IF(0x200) DF(0x400) NT(0x4000) AC(0x40000)
+    // on syscall entry so Ring 0 never inherits user-controlled flags.
+    io.wrmsr(io.MSR_SFMASK, 0x00044700);
 
     // 5. Configure IA32_KERNEL_GS_BASE to point to per-core CpuControlBlock
     io.wrmsr(io.MSR_KERNEL_GS_BASE, @intFromPtr(ccb));
@@ -135,11 +180,9 @@ fn handleActorSpawn(name_ptr: u64, name_len: u64) i64 {
     if (caller) |c| {
         defer releaseActorRef(c);
         if (c.page_table_base != 0) {
-            const page_start = name_ptr & ~@as(u64, 0xFFF);
-            const page_end = (name_ptr + name_len - 1) & ~@as(u64, 0xFFF);
-            if (vmm.virtToPhys(c.page_table_base, page_start) == null or
-                vmm.virtToPhys(c.page_table_base, page_end) == null)
-            {
+            // Every level must be U/S=1: cloned kernel identity pages are
+            // present below USERLAND_MAX but are supervisor mappings.
+            if (!vmm.rangeIsUserAccessible(c.page_table_base, name_ptr, name_len)) {
                 return -3;
             }
         }
@@ -179,6 +222,7 @@ fn handleActorKill(id_val: u64) i64 {
 }
 
 fn handleActorStatus(id_val: u64) i64 {
+    if (!checkCallerAuthority(.actor_control, Rights.READ)) return -1;
     const reg = actor_mod.active_registry orelse return -1;
     if (id_val > std.math.maxInt(u32)) return -1;
     const actor = reg.get(@intCast(id_val)) orelse return -1;
@@ -202,7 +246,9 @@ fn handleCapGrant(target_id: u64, cap_slot: u64, rights_mask: u64) i64 {
 
     var granted = cap;
     granted.rights = cap.rights & @as(u16, @truncate(rights_mask));
-    const handle = dest.insertCap(granted) catch return -5;
+    // Grant through the caller's CSpace so the child cap keeps revocation
+    // lineage to the parent slot (insertCap would orphan it).
+    const handle = caller.cspace.grant(slot, dest.cspace, granted.rights) catch return -5;
     return @intCast(handle);
 }
 
@@ -217,28 +263,46 @@ fn handleCapRevoke(cap_slot: u64) i64 {
 
 fn handleMemMap(virt: u64, phys: u64, flags: u64) i64 {
     if ((phys & 0xFFF) != 0 or (virt & 0xFFF) != 0) return -4;
-    if (virt >= 0x0000_8000_0000_0000) return -4;
+    if (virt == 0 or virt >= 0x0000_8000_0000_0000) return -4;
     const caller = getCallerActor() orelse return -1;
     defer releaseActorRef(caller);
     if (!caller.authorizesPhysicalExtent(phys, 4096, Rights.WRITE)) return -1;
     if (caller.page_table_base == 0) return -2;
-    var sanitized_flags = (flags & ~vmm.PAGE_ANON) | vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_MMIO;
-    if ((sanitized_flags & vmm.PAGE_WRITABLE) != 0) {
+    // Allowlist only: caller may ask for WRITABLE and/or NO_EXECUTE. Every
+    // other bit (phys-field bits, HUGE, PINNED, GLOBAL) is dropped, so a
+    // Ring-3 frame cannot smuggle an arbitrary physical base into the PTE.
+    var sanitized_flags = vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_MMIO;
+    if ((flags & vmm.PAGE_WRITABLE) != 0) {
+        sanitized_flags |= vmm.PAGE_WRITABLE | vmm.PAGE_NO_EXECUTE;
+    } else if ((flags & vmm.PAGE_NO_EXECUTE) != 0) {
         sanitized_flags |= vmm.PAGE_NO_EXECUTE;
     }
-    if (!vmm.mapPage(caller.page_table_base, virt, phys, sanitized_flags)) {
+    const ptb = caller.page_table_base;
+    if (!vmm.splitHugePages(ptb, virt)) return -3;
+    // Never map over an existing leaf: cloned kernel identity pages and
+    // already-mapped user pages are both collisions in the actor space.
+    if ((vmm.pageTableEntry(ptb, virt) & vmm.PAGE_PRESENT) != 0) return -3;
+    if (!vmm.mapPage(ptb, virt, phys, sanitized_flags)) return -3;
+    if (!vmm.allowUserAccess(ptb, virt)) {
+        _ = vmm.unmapPage(ptb, virt);
         return -3;
     }
     return 0;
 }
 
 fn handleMemUnmap(virt: u64) i64 {
-    if ((virt & 0xFFF) != 0 or virt >= 0x0000_8000_0000_0000) return -4;
+    if ((virt & 0xFFF) != 0 or virt == 0 or virt >= 0x0000_8000_0000_0000) return -4;
     const caller = getCallerActor() orelse return -1;
     defer releaseActorRef(caller);
     if (!caller.hasCap(.memory_extent, Rights.WRITE) and caller.id != actor_mod.GENESIS_ACTOR_ID) return -1;
     if (caller.page_table_base == 0) return -2;
-    if (!vmm.unmapPage(caller.page_table_base, virt)) {
+    const ptb = caller.page_table_base;
+    if (!vmm.splitHugePages(ptb, virt)) return -3;
+    const leaf = vmm.pageTableEntry(ptb, virt);
+    // Cloned kernel identity leaves are supervisor mappings: unmapping one
+    // from the actor space must never succeed.
+    if ((leaf & vmm.PAGE_PRESENT) != 0 and (leaf & vmm.PAGE_USER) == 0) return -3;
+    if (!vmm.unmapPage(ptb, virt)) {
         return -3;
     }
     return 0;
@@ -249,11 +313,14 @@ fn handleFrameInfo(frame_idx: u64) i64 {
     const has_storage = checkCallerAuthority(.storage_device, Rights.WRITE);
     if (!has_net and !has_storage) return -1;
 
+    if (frame_idx > std.math.maxInt(usize)) return -1;
     if (frame_info_fn) |info_fn| {
         const addr = info_fn(@intCast(frame_idx)) orelse return -1;
         return @as(i64, @bitCast(addr));
     }
-    return @as(i64, @bitCast(frame_idx * 4096));
+    const mul = @mulWithOverflow(frame_idx, @as(u64, 4096));
+    if (mul[1] != 0) return -1;
+    return @as(i64, @bitCast(mul[0]));
 }
 
 fn handleIrqAck(irq: u64) i64 {
@@ -282,6 +349,9 @@ pub export fn kernelSyscallDispatch(
             break :blk @as(i64, 0);
         },
         .actor_count => blk: {
+            if (!checkCallerAuthority(.actor_control, Rights.READ)) {
+                break :blk @as(i64, -1);
+            }
             if (actor_mod.active_registry) |reg| {
                 break :blk @as(i64, @intCast(reg.active_count));
             }
@@ -296,7 +366,12 @@ pub export fn kernelSyscallDispatch(
         .mem_unmap => handleMemUnmap(a1),
         .frame_info => handleFrameInfo(a1),
         .irq_ack => handleIrqAck(a1),
-        .reboot => 0,
+        .reboot => blk: {
+            if (!checkCallerAuthority(.actor_control, Rights.EXECUTE)) {
+                break :blk @as(i64, -1);
+            }
+            break :blk @as(i64, 0);
+        },
         else => -1,
     };
 }
@@ -314,8 +389,28 @@ test "syscall control block alignment and msr constants" {
     try std.testing.expect(cb.kernel_rsp == 0xFFFF_8000_0001_0000);
     try std.testing.expect(cb.current_actor_id == 42);
 
-    const star_calc: u64 = (@as(u64, 0x0018) << 48) | (@as(u64, 0x0008) << 32);
-    try std.testing.expectEqual(@as(u64, 0x0018000800000000), star_calc);
+    const star_calc: u64 = ((@as(u64, gdt.USER_CS32) | 3) << 48) | (@as(u64, gdt.KERNEL_CS) << 32);
+    try std.testing.expectEqual(@as(u64, 0x001B000800000000), star_calc);
+}
+
+test "syscall dispatch: invalid and unimplemented numbers return -1" {
+    const allocator = std.testing.allocator;
+    var registry = actor_mod.ActorRegistry.init();
+    setRegistry(&registry);
+    setAllocator(allocator);
+    setActorId(0);
+    defer {
+        actor_mod.active_registry = null;
+        kernel_allocator = null;
+    }
+    const genesis = try registry.spawn(allocator, 0, "genesis", 16, 0);
+    defer registry.terminate(allocator, genesis.id) catch {};
+
+    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(0, 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(@intFromEnum(SyscallNumber.actor_wait), 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(@intFromEnum(SyscallNumber.ipc_send), 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(std.math.maxInt(u64), 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(1 << 52, 0, 0, 0, 0, 0));
 }
 
 test "syscall dispatch: genesis actor has root authority" {

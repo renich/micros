@@ -10,6 +10,9 @@ const vmm = @import("mem/vmm.zig");
 
 pub const USERLAND_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
 pub const MAX_SEGMENTS: usize = 8;
+/// Per-segment residency ceiling. Bounds the mapping loop (WCET) and PMM
+/// exhaustion from a tiny header advertising a huge .bss.
+pub const MAX_SEGMENT_MEMSZ: u64 = 64 << 20;
 
 pub const SegmentPlan = struct {
     offset: u64,
@@ -87,16 +90,30 @@ fn validateSegment(elf: []const u8, base: usize) !SegmentPlan {
         .memsz = rd64(elf, base + 40),
     };
     if (seg.memsz == 0 or seg.filesz > seg.memsz) return error.InvalidSegment;
+    if (seg.memsz > MAX_SEGMENT_MEMSZ) return error.InvalidSegment;
+    if (seg.vaddr < 0x1000) return error.InvalidSegment;
+    // W^X: a segment is never both writable and executable.
+    if ((seg.flags & PF_W) != 0 and (seg.flags & PF_X) != 0) return error.WritableExecutableSegment;
     if (try checkedAdd(seg.offset, seg.filesz) > elf.len) return error.TruncatedImage;
     if (try checkedAdd(seg.vaddr, seg.memsz) > USERLAND_MAX) return error.SegmentOutOfRange;
     return seg;
 }
 
+fn pageRange(vaddr: u64, memsz: u64) struct { start: u64, end: u64 } {
+    return .{
+        .start = vaddr & ~@as(u64, 0xFFF),
+        .end = (vaddr + memsz + 0xFFF) & ~@as(u64, 0xFFF),
+    };
+}
+
 fn collectSegment(image: *LoadedImage, seg: SegmentPlan) !bool {
     const vend = try checkedAdd(seg.vaddr, seg.memsz);
+    // Page-aligned overlap: byte-disjoint segments sharing a 4 KiB frame
+    // would overwrite each other's PTE and leak the first frame.
+    const mine = pageRange(seg.vaddr, seg.memsz);
     for (image.segments[0..image.segment_count]) |other| {
-        const oend = try checkedAdd(other.vaddr, other.memsz);
-        if (seg.vaddr < oend and other.vaddr < vend) return error.OverlappingSegments;
+        const theirs = pageRange(other.vaddr, other.memsz);
+        if (mine.start < theirs.end and theirs.start < mine.end) return error.OverlappingSegments;
     }
     const executable = image.entry >= seg.vaddr and image.entry < vend and (seg.flags & PF_X) != 0;
     image.segments[image.segment_count] = seg;
@@ -169,14 +186,26 @@ pub fn mapElf(pml4_phys: u64, elf: []const u8, image: LoadedImage) !void {
 
 fn mapSegment(pml4_phys: u64, elf: []const u8, seg: SegmentPlan) !void {
     const page_start = seg.vaddr & ~@as(u64, 0xFFF);
-    const vend = seg.vaddr + seg.memsz; // overflow already excluded by parseElf
+    const vend = try checkedAdd(seg.vaddr, seg.memsz);
     const page_end = (try checkedAdd(vend, 0xFFF)) & ~@as(u64, 0xFFF);
     const flags = segmentFlags(seg.flags);
     var virt = page_start;
     while (virt < page_end) : (virt += 4096) {
+        if (!vmm.splitHugePages(pml4_phys, virt)) return error.OutOfMemory;
+        // Any present leaf here is a collision: cloned kernel identity
+        // pages or a frame from an earlier segment sharing this page.
+        if ((vmm.pageTableEntry(pml4_phys, virt) & vmm.PAGE_PRESENT) != 0) {
+            return error.AddressCollision;
+        }
         const phys = pmm.allocPage() orelse return error.OutOfMemory;
-        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) return error.MapFailed;
-        if (!vmm.allowUserAccess(pml4_phys, virt)) return error.MapFailed;
+        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) {
+            pmm.freePage(phys);
+            return error.MapFailed;
+        }
+        if (!vmm.allowUserAccess(pml4_phys, virt)) {
+            _ = vmm.unmapPage(pml4_phys, virt);
+            return error.MapFailed;
+        }
         const dst: *[4096]u8 = @ptrFromInt(phys + vmm.hhdm_base);
         @memset(dst, 0);
         copySegmentPage(elf, seg, virt, dst);
@@ -213,6 +242,43 @@ test "elf loader rejects truncated and bad-magic images" {
     var bad = buf;
     bad[1] = 'X';
     try std.testing.expectError(error.BadMagic, parseElf(bad[0..elf.len]));
+}
+
+test "elf loader rejects writable executable segments" {
+    var buf: [4096]u8 = undefined;
+    const code = [_]u8{0x90};
+    _ = try buildMinimalElf(&buf, &code, 0x400000);
+    wr32(&buf, 68, PF_W | PF_X);
+    try std.testing.expectError(error.WritableExecutableSegment, parseElf(buf[0 .. EHDR_SIZE + PHDR_SIZE + 1]));
+}
+
+test "elf loader rejects oversized and null-address segments" {
+    var buf: [4096]u8 = undefined;
+    const code = [_]u8{0x90};
+    _ = try buildMinimalElf(&buf, &code, 0x400000);
+    wr64(&buf, 104, MAX_SEGMENT_MEMSZ + 1);
+    try std.testing.expectError(error.InvalidSegment, parseElf(buf[0 .. EHDR_SIZE + PHDR_SIZE + 1]));
+    _ = try buildMinimalElf(&buf, &code, 0);
+    try std.testing.expectError(error.InvalidSegment, parseElf(buf[0 .. EHDR_SIZE + PHDR_SIZE + 1]));
+}
+
+test "elf loader rejects page-sharing segment pairs" {
+    var buf: [4096]u8 = undefined;
+    const code = [_]u8{0x90};
+    _ = try buildMinimalElf(&buf, &code, 0x400000);
+    wr64(&buf, 96, 0x100);
+    wr64(&buf, 104, 0x100);
+    wr16(&buf, 56, 2);
+    const base2 = EHDR_SIZE + PHDR_SIZE;
+    wr32(&buf, base2, PT_LOAD);
+    wr32(&buf, base2 + 4, 4);
+    wr64(&buf, base2 + 8, EHDR_SIZE + 2 * PHDR_SIZE);
+    wr64(&buf, base2 + 16, 0x400800);
+    wr64(&buf, base2 + 24, 0x400800);
+    wr64(&buf, base2 + 32, 0x100);
+    wr64(&buf, base2 + 40, 0x100);
+    wr64(&buf, base2 + 48, 0x1000);
+    try std.testing.expectError(error.OverlappingSegments, parseElf(buf[0..1024]));
 }
 
 test "elf loader rejects entry outside executable segments" {

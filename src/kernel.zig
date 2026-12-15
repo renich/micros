@@ -102,6 +102,7 @@ test "kernel module tests" {
     _ = @import("kernel/arch/x86_64/gdt.zig");
     _ = @import("kernel/arch/x86_64/syscall.zig");
     _ = @import("kernel/mem/vmm.zig");
+    _ = @import("kernel/elf_loader.zig");
     _ = @import("kernel/arch/x86_64/apic.zig");
     _ = @import("kernel/sched/smp.zig");
     _ = @import("kernel/arch/x86_64/idt.zig");

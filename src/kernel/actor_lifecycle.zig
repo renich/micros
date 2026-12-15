@@ -306,29 +306,104 @@ pub const Ring3ThreadContext = struct {
     actor: *actor_mod.Actor,
     entry: u64,
     user_rsp: u64,
+    cleaned: bool = false,
 };
+
+fn finishRing3Thread(act_ctx: *Ring3ThreadContext) void {
+    if (act_ctx.cleaned) return;
+    act_ctx.cleaned = true;
+    const actor = act_ctx.actor;
+    const actor_id = actor.id;
+    const alloc = act_ctx.allocator;
+    // Refs: init=1 (registry) + 1 (this context). The fault path already
+    // released the context ref in markActorFaulted, so drop it here only
+    // when the count shows it still exists.
+    const refs = actor.ref_count.load(.acquire);
+    if (global_registry) |reg| {
+        reg.terminate(alloc, actor_id) catch actor.release();
+    } else {
+        actor.release();
+    }
+    if (refs > 1) actor.release();
+}
+
+/// Scheduler termination hook entry: a CPU fault abandons the fiber frame,
+/// so deferred cleanup never runs. This finishes the actor teardown and
+/// reclaims the context the defer deliberately left allocated.
+pub fn cleanupRing3Fiber(fib: *fiber_mod.Fiber) void {
+    if (fib.entry != ring3Thread or fib.user_data == null) return;
+    const act_ctx: *Ring3ThreadContext = @ptrCast(@alignCast(fib.user_data.?));
+    const alloc = act_ctx.allocator;
+    finishRing3Thread(act_ctx);
+    alloc.destroy(act_ctx);
+}
+
+/// SYSRET transition template. One pointer operand copied to RBX first:
+/// separate register operands can be allocated to RCX/R11 and clobber
+/// each other mid-template. Interrupts stay off across the RSP switch,
+/// and every other GPR plus DS/ES/FS/GS selectors are zeroed so no
+/// Ring-0 value leaks into Ring 3.
+const RING3_TRANSITION =
+    "cli\n" ++
+    "movq %[ctx], %%rbx\n" ++
+    std.fmt.comptimePrint("movq {d}(%%rbx), %%rcx\n", .{@offsetOf(Ring3ThreadContext, "entry")}) ++
+    std.fmt.comptimePrint("movq {d}(%%rbx), %%rsp\n", .{@offsetOf(Ring3ThreadContext, "user_rsp")}) ++
+    "movq $0x202, %%r11\n" ++
+    "xorq %%rax, %%rax\n" ++
+    "xorq %%rbx, %%rbx\n" ++
+    "xorq %%rdx, %%rdx\n" ++
+    "xorq %%rsi, %%rsi\n" ++
+    "xorq %%rdi, %%rdi\n" ++
+    "xorq %%r8, %%r8\n" ++
+    "xorq %%r9, %%r9\n" ++
+    "xorq %%r10, %%r10\n" ++
+    "xorq %%rbp, %%rbp\n" ++
+    "movw %%ax, %%ds\n" ++
+    "movw %%ax, %%es\n" ++
+    "movw %%ax, %%fs\n" ++
+    "movw %%ax, %%gs\n" ++
+    "sysretq";
+
+fn enterRing3(act_ctx: *Ring3ThreadContext) void {
+    // STAR supplies the user CS/SS selectors (0x2B/0x23). The
+    // context-switch hook has already loaded this actor's PML4 into CR3.
+    const transition = RING3_TRANSITION;
+    var d_rax: u64 = undefined;
+    var d_rbx: u64 = undefined;
+    var d_rcx: u64 = undefined;
+    var d_rdx: u64 = undefined;
+    var d_rsi: u64 = undefined;
+    var d_rdi: u64 = undefined;
+    var d_r8: u64 = undefined;
+    var d_r9: u64 = undefined;
+    var d_r10: u64 = undefined;
+    var d_r11: u64 = undefined;
+    var d_rbp: u64 = undefined;
+    asm volatile (transition
+        : [o_rax] "={rax}" (d_rax),
+          [o_rbx] "={rbx}" (d_rbx),
+          [o_rcx] "={rcx}" (d_rcx),
+          [o_rdx] "={rdx}" (d_rdx),
+          [o_rsi] "={rsi}" (d_rsi),
+          [o_rdi] "={rdi}" (d_rdi),
+          [o_r8] "={r8}" (d_r8),
+          [o_r9] "={r9}" (d_r9),
+          [o_r10] "={r10}" (d_r10),
+          [o_r11] "={r11}" (d_r11),
+          [o_rbp] "={rbp}" (d_rbp),
+        : [ctx] "r" (act_ctx),
+        : .{ .memory = true });
+    _ = .{ d_rax, d_rbx, d_rcx, d_rdx, d_rsi, d_rdi, d_r8, d_r9, d_r10, d_r11, d_rbp };
+}
 
 pub fn ring3Thread(ctx: ?*anyopaque) void {
     const act_ctx = @as(*Ring3ThreadContext, @ptrCast(@alignCast(ctx.?)));
     const actor = act_ctx.actor;
+    defer finishRing3Thread(act_ctx);
     if (actor.state == .terminated or actor.state == .faulted) return;
     actor.transitionTo(.running) catch return;
     syscall_mod.setActorId(actor.id);
-    // Enter Ring 3 via SYSRET: RCX = entry RIP, R11 = RFLAGS, RSP = user
-    // stack. STAR supplies the user CS/SS selectors (0x2B/0x23). The
-    // context-switch hook has already loaded this actor's PML4 into CR3.
-    // One pointer operand copied to RBX first: separate register operands
-    // can be allocated to RCX/R11 and clobber each other mid-template.
-    const transition =
-        "movq %[ctx], %%rbx\n" ++
-        std.fmt.comptimePrint("movq {d}(%%rbx), %%rcx\n", .{@offsetOf(Ring3ThreadContext, "entry")}) ++
-        std.fmt.comptimePrint("movq {d}(%%rbx), %%rsp\n", .{@offsetOf(Ring3ThreadContext, "user_rsp")}) ++
-        "movq $0x202, %%r11\n" ++
-        "sysretq";
-    asm volatile (transition
-        :
-        : [ctx] "r" (act_ctx),
-    );
+    enterRing3(act_ctx);
     while (true) asm volatile ("hlt");
 }
 
@@ -336,22 +411,41 @@ const RING3_STACK_BASE: u64 = 0x0000_7FFF_F000_0000;
 const RING3_STACK_PAGES: u64 = 16;
 
 fn mapRing3Stack(pml4_phys: u64) !u64 {
-    const flags = vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_ANON | vmm.PAGE_WRITABLE | vmm.PAGE_NO_EXECUTE;
+    // XD bit is a reserved-bit fault when NXE is disabled: only set it when
+    // the CPU advertised NX and initCore actually enabled NXE.
+    const nx_bit: u64 = if (syscall_mod.nx_supported) vmm.PAGE_NO_EXECUTE else 0;
+    const flags = vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_ANON | vmm.PAGE_WRITABLE | nx_bit;
     for (0..RING3_STACK_PAGES) |i| {
         const phys = pmm.allocPage() orelse return error.OutOfMemory;
         const virt = RING3_STACK_BASE + i * 4096;
-        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) return error.MapFailed;
-        if (!vmm.allowUserAccess(pml4_phys, virt)) return error.MapFailed;
+        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) {
+            pmm.freePage(phys);
+            return error.MapFailed;
+        }
+        if (!vmm.allowUserAccess(pml4_phys, virt)) {
+            _ = vmm.unmapPage(pml4_phys, virt);
+            return error.MapFailed;
+        }
         const page: *[4096]u8 = @ptrFromInt(phys + vmm.hhdm_base);
         @memset(page, 0);
     }
     return (RING3_STACK_BASE + RING3_STACK_PAGES * 4096 - 16) & ~@as(u64, 0xF);
 }
 
+fn segmentOverlapsRing3Stack(image: elf_loader.LoadedImage) bool {
+    const stack_end = RING3_STACK_BASE + RING3_STACK_PAGES * 4096;
+    for (image.segments[0..image.segment_count]) |seg| {
+        const vend = seg.vaddr + seg.memsz;
+        if (seg.vaddr < stack_end and RING3_STACK_BASE < vend) return true;
+    }
+    return false;
+}
+
 pub fn spawnRing3Actor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
     const reg = global_registry orelse return error.NoRegistry;
     const sched = global_sched orelse return error.SchedulerNotReady;
     const image = try elf_loader.parseElf(elf_bytes);
+    if (segmentOverlapsRing3Stack(image)) return error.OverlappingSegments;
     const pml4_phys = vmm.createActorAddressSpace() orelse return error.OutOfMemory;
     var owned = false;
     errdefer if (!owned) vmm.destroyActorAddressSpace(pml4_phys);

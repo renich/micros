@@ -32,7 +32,7 @@ pub const FB_OBJECT_ID: u32 = 1;
 
 pub fn initDisplay(allocator: std.mem.Allocator, fb_info: boot_info_mod.FramebufferInfo) !void {
     if (fb_info.base_addr == 0) return error.InvalidFramebuffer;
-    owned_fb = fb_mod.Framebuffer.init(fb_info);
+    if (owned_daemon != null) return error.AlreadyInitialized;
     const fb_cap = cap_mod.Capability{
         .cap_type = .framebuffer,
         .rights = cap_mod.Rights.WRITE | cap_mod.Rights.READ,
@@ -40,7 +40,11 @@ pub fn initDisplay(allocator: std.mem.Allocator, fb_info: boot_info_mod.Framebuf
         .data_addr = fb_info.base_addr,
         .data_size = fb_info.size_bytes,
     };
-    owned_daemon = try gopd_mod.GopDaemon.init(allocator, fb_info, fb_cap);
+    // Publish neither field until the daemon constructs successfully, so
+    // a failed init leaves no half-owned framebuffer behind.
+    const daemon = try gopd_mod.GopDaemon.init(allocator, fb_info, fb_cap);
+    owned_fb = fb_mod.Framebuffer.init(fb_info);
+    owned_daemon = daemon;
 }
 
 pub fn deinitDisplay() void {

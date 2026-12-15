@@ -57,7 +57,8 @@ the current tree:
 * ``serial.zig`` (270 LOC): write-only COM1 fail-safe logger.
 * ``abi.zig`` (975 LOC): LSTAR multiplexer and token check only.
 
-Retained total today is 8,828 LOC. The Milestone 42 target is
+Retained total at the Stage-4 measured baseline is 8,691 LOC
+(checker-verified appendix in the M42 roadmap). The Milestone 42 target is
 4,665 LOC after excising daemon instantiators from boot, high-level
 token validation from ``cap/``, and string dispatch from ``ipc/``.
 The original sub-2,000 LOC aspiration is structurally infeasible
@@ -86,8 +87,10 @@ typed ABI. Each daemon holds explicit device or endpoint tokens.
 * **aid** (3,054 LOC, order M42.4): tool parser, dispatcher, and
   LLM clients via ``ai_abi.zig``. Holds only an attenuated socket
   over IPC. Provider endpoints, keys, and TLS policy live here,
-  never in Ring 0. The build-time ``ai_*`` kernel options are
-  bring-up scaffolding and are removed at M42.4.
+  never in Ring 0. The build-time ``ai_*`` kernel options remain as
+  boot-time configuration that constructs the ``ai_abi`` provider
+  config in main; no provider logic executes in Ring 0 beyond that
+  construction.
 * **gopd** (3,628 LOC, order M42.5): rasterizer, window manager,
   canvas, and input mux via ``window_abi.zig``. Holds the GOP
   framebuffer extent token. Input drivers move with it.

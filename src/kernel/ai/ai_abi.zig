@@ -36,6 +36,7 @@ var owned_req_ring = ring_mod.SpscRingBuffer.init();
 var owned_resp_ring = ring_mod.SpscRingBuffer.init();
 
 pub fn initDaemon(allocator: std.mem.Allocator, cfg: ai_mod.provider.ProviderConfig) void {
+    if (owned_daemon != null) return;
     const ipc_cap = cap_mod.Capability{
         .cap_type = .ipc_ring,
         .rights = cap_mod.Rights.ALL,
@@ -61,13 +62,28 @@ pub fn getOwnedDaemon() ?*aid_mod.AiDaemon {
     return null;
 }
 
+/// Re-point the daemon at the net stack's current daemon/stack. A
+/// deinit+init cycle on net_abi replaces both; cached pointers from
+/// ai init time would otherwise dangle into freed stack state.
+fn refreshNetRefs(daemon: *aid_mod.AiDaemon) void {
+    daemon.net_daemon = net_abi_mod.getOwnedDaemon();
+    if (net_abi_mod.getStack()) |st| {
+        owned_tls_adapter.init(st);
+        daemon.tls_adapter = &owned_tls_adapter;
+    } else {
+        daemon.tls_adapter = null;
+    }
+}
+
 pub fn processClientIpc() usize {
     var daemon = &(owned_daemon orelse return 0);
+    refreshNetRefs(daemon);
     return daemon.processClientIpc();
 }
 
 pub fn dispatchPrompt(prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize {
     if (owned_daemon) |*daemon| {
+        refreshNetRefs(daemon);
         return daemon.dispatchPrompt(prompt_ptr[0..prompt_len], out_ptr[0..out_len]);
     }
     return ai_mod.mock.generateResponse(prompt_ptr[0..prompt_len], out_ptr[0..out_len]) catch 0;

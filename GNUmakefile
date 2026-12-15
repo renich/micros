@@ -56,10 +56,10 @@ test-sandbox: all
 ## test-qemu: Alias for test-sandbox
 test-qemu: test-sandbox
 
-## test-uefi: Boot the bare-metal UEFI image in QEMU/KVM and await the shell prompt
+## test-uefi: Boot the bare-metal UEFI image in QEMU/KVM and await the Ring-3 syscall sentinel
 test-uefi: all
 	@echo "=> Booting bare-metal UEFI image in QEMU/KVM..."
-	./tools/micros-runner --mode uefi --timeout 30
+	./tools/micros-runner --mode uefi --timeout 30 --expect "ELF actor executed syscalls in Ring 3"
 
 ## test-persistence: Verify the workspace catalog and CAS cache across a cold reboot
 test-persistence: all

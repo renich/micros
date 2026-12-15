@@ -16,13 +16,23 @@ const Rights = cap_mod.Rights;
 const replication_mod = @import("replication.zig");
 
 pub var global_replication: replication_mod.ReplicationManager = replication_mod.ReplicationManager.init();
-pub var owned_daemon: ?P2pDaemon = null;
-pub var active_p2pd: ?*P2pDaemon = null;
+var owned_daemon: ?P2pDaemon = null;
+var active_p2pd: ?*P2pDaemon = null;
+
+pub fn getOwnedDaemon() ?*P2pDaemon {
+    if (owned_daemon) |*daemon| return daemon;
+    return null;
+}
+
+pub fn getActiveDaemon() ?*P2pDaemon {
+    return active_p2pd;
+}
 pub var caller_auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool = null;
 
 pub const BeaconOutcome = enum { ignored, handled, new_peer };
 
 pub fn initDaemon(allocator: std.mem.Allocator, seed: [32]u8, port: u16) !void {
+    if (owned_daemon != null) return;
     owned_daemon = try P2pDaemon.init(allocator, seed, port);
     active_p2pd = &owned_daemon.?;
 }
