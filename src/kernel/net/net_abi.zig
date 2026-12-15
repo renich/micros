@@ -20,6 +20,85 @@ pub var active_net_stack: ?*NetworkStack = null;
 pub var caller_auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool = null;
 pub var caller_id_fn: ?*const fn () u32 = null;
 
+const netd_mod = @import("../../userland/netd/netd.zig");
+const virtio_net_mod = @import("../drivers/virtio_net.zig");
+
+/// Genesis CSpace object ids for the network device (assigned in kernel main).
+pub const NET_OBJECT_ID: u32 = 4;
+pub const NET_IRQ_OBJECT_ID: u32 = 11;
+
+var owned_daemon: ?netd_mod.NetDaemon = null;
+
+pub const DhcpOutcome = enum { offline, bound, link_local };
+
+pub fn initDaemon(allocator: std.mem.Allocator, virt_dev: ?*virtio_net_mod.VirtioNetDevice) void {
+    const net_cap = cap_mod.Capability{
+        .cap_type = .network_device,
+        .rights = Rights.ALL,
+        .object_id = NET_OBJECT_ID,
+        .data_addr = if (virt_dev != null) @intFromPtr(virt_dev.?) else 0,
+        .data_size = if (virt_dev != null) @sizeOf(virtio_net_mod.VirtioNetDevice) else 0,
+    };
+    const irq_cap = cap_mod.Capability{
+        .cap_type = .irq_endpoint,
+        .rights = Rights.WRITE,
+        .object_id = NET_IRQ_OBJECT_ID,
+        .data_addr = 0,
+        .data_size = 0,
+    };
+    owned_daemon = netd_mod.NetDaemon.init(allocator, virt_dev, net_cap, irq_cap);
+}
+
+pub fn deinitDaemon() void {
+    if (owned_daemon) |*daemon| daemon.deinit();
+    owned_daemon = null;
+}
+
+pub fn getOwnedDaemon() ?*netd_mod.NetDaemon {
+    if (owned_daemon) |*daemon| return daemon;
+    return null;
+}
+
+pub fn getStack() ?*NetworkStack {
+    const daemon = owned_daemon orelse return null;
+    return daemon.stack;
+}
+
+pub fn startDhcp() DhcpOutcome {
+    var daemon = &(owned_daemon orelse return .offline);
+    const vdev = daemon.virtio_dev orelse return .offline;
+    const bound = daemon.startDhcp() catch false;
+    if (bound) return .bound;
+    if (daemon.stack) |st| {
+        st.dhcp_config = .{
+            .ip = [4]u8{ 192, 168, 100, vdev.mac[5] },
+            .subnet_mask = [4]u8{ 255, 255, 255, 0 },
+            .gateway = [4]u8{ 192, 168, 100, 1 },
+            .dns_server = [4]u8{ 1, 1, 1, 1 },
+            .server_id = [4]u8{ 192, 168, 100, 1 },
+            .lease_seconds = 86400,
+            .bound = true,
+        };
+    }
+    return .link_local;
+}
+
+pub fn setUdpBeaconHandler(handler: ?*const fn (ctx: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void) void {
+    var daemon = &(owned_daemon orelse return);
+    daemon.setUdpBeaconHandler(null, handler);
+}
+
+pub fn poll() usize {
+    var daemon = &(owned_daemon orelse return 0);
+    return daemon.poll();
+}
+
+pub fn sendUdpBroadcast(port: u16, payload: []const u8) usize {
+    const stack = getStack() orelse return 0;
+    stack.sendUdpBroadcast(port, port, payload) catch return 0;
+    return 1;
+}
+
 pub fn setNetworkContext(
     stack: ?*NetworkStack,
     auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool,
@@ -226,4 +305,19 @@ test "network abi listen and accept with dummy stack" {
     var invalid_port = [_]Value{Value{ .integer = 70000 }};
     const invalid_res = try nativeSysNetListen(&vm, &invalid_port);
     try std.testing.expectEqual(@as(i64, -1), invalid_res.integer);
+}
+
+test "network abi daemon ownership fails closed offline" {
+    defer deinitDaemon();
+
+    try std.testing.expectEqual(@as(?*netd_mod.NetDaemon, null), getOwnedDaemon());
+    try std.testing.expectEqual(@as(?*NetworkStack, null), getStack());
+    try std.testing.expectEqual(DhcpOutcome.offline, startDhcp());
+    try std.testing.expectEqual(@as(usize, 0), poll());
+    try std.testing.expectEqual(@as(usize, 0), sendUdpBroadcast(8123, "beacon"));
+
+    initDaemon(std.testing.allocator, null);
+    try std.testing.expect(getOwnedDaemon() != null);
+    try std.testing.expectEqual(@as(?*NetworkStack, null), getStack());
+    try std.testing.expectEqual(DhcpOutcome.offline, startDhcp());
 }

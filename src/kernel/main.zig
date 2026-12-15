@@ -48,7 +48,6 @@ const catalog_root_mod = @import("storage/catalog_root.zig");
 const net_mod = @import("net.zig");
 const spki_mod = @import("net/spki.zig");
 const ai_mod = @import("ai.zig");
-const netd_mod = @import("../userland/netd/netd.zig");
 const aid_mod = @import("../userland/aid/aid.zig");
 const gopd_mod = @import("../userland/gopd/gopd.zig");
 const compositor_mod = @import("compositor.zig");
@@ -74,7 +73,6 @@ var global_pointer: ?compositor_mod.PointerState = null;
 var global_supervisor: ?supervisor_mod.Supervisor = null;
 var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
-var global_netd: ?netd_mod.NetDaemon = null;
 var global_tls_adapter: net_mod.tls_stream.TcpStreamAdapter = undefined;
 var global_aid: ?aid_mod.AiDaemon = null;
 var global_gopd: ?gopd_mod.GopDaemon = null;
@@ -239,35 +237,13 @@ fn dmaPinBridge(virt_addr: usize, len_bytes: usize) ?u64 {
 }
 
 fn initNetDaemon(allocator: std.mem.Allocator) void {
-    const net_cap = cap_mod.Capability{
-        .cap_type = .network_device,
-        .rights = cap_mod.Rights.ALL,
-        .object_id = CAP_OBJ_NETWORK,
-        .data_addr = if (global_virtio_net != null) @intFromPtr(&global_virtio_net.?) else 0,
-        .data_size = if (global_virtio_net != null) @sizeOf(virtio_net_mod.VirtioNetDevice) else 0,
-    };
-    const irq_cap = cap_mod.Capability{ .cap_type = .irq_endpoint, .rights = cap_mod.Rights.WRITE, .object_id = 11, .data_addr = 0, .data_size = 0 };
     const virt_ptr = if (global_virtio_net != null) &global_virtio_net.? else null;
-    global_netd = netd_mod.NetDaemon.init(allocator, virt_ptr, net_cap, irq_cap);
-    const netd = &(global_netd orelse return);
-    const vdev = netd.virtio_dev orelse return;
-    const bound = netd.startDhcp() catch false;
-    if (bound) {
-        serial.writeStatusOk("dhcp", "Network IPv4 lease acquired via VirtIO-Net");
-        return;
+    abi_mod.net_abi.initDaemon(allocator, virt_ptr);
+    switch (abi_mod.net_abi.startDhcp()) {
+        .bound => serial.writeStatusOk("dhcp", "Network IPv4 lease acquired via VirtIO-Net"),
+        .link_local => serial.writeStatusOk("dhcp", "Assigned link-local mesh IPv4 (192.168.100.x)"),
+        .offline => {},
     }
-    if (netd.stack) |st| {
-        st.dhcp_config = .{
-            .ip = [4]u8{ 192, 168, 100, vdev.mac[5] },
-            .subnet_mask = [4]u8{ 255, 255, 255, 0 },
-            .gateway = [4]u8{ 192, 168, 100, 1 },
-            .dns_server = [4]u8{ 1, 1, 1, 1 },
-            .server_id = [4]u8{ 192, 168, 100, 1 },
-            .lease_seconds = 86400,
-            .bound = true,
-        };
-    }
-    serial.writeStatusOk("dhcp", "Assigned link-local mesh IPv4 (192.168.100.x)");
 }
 
 fn initAiDaemon(allocator: std.mem.Allocator) void {
@@ -282,15 +258,12 @@ fn initAiDaemon(allocator: std.mem.Allocator) void {
         .thinking_level = config.ai_thinking_level,
     };
     const ipc_cap = cap_mod.Capability{ .cap_type = .ipc_ring, .rights = cap_mod.Rights.ALL, .object_id = 1, .data_addr = @intFromPtr(&global_ai_req_ring), .data_size = @sizeOf(ipc_mod.SpscRingBuffer) };
-    const net_ptr = if (global_netd != null) &global_netd.? else null;
-    global_aid = aid_mod.AiDaemon.init(allocator, ai_cfg, net_ptr, ipc_cap);
+    global_aid = aid_mod.AiDaemon.init(allocator, ai_cfg, abi_mod.net_abi.getOwnedDaemon(), ipc_cap);
     if (global_aid) |*aid_inst| {
         aid_inst.setRings(&global_ai_req_ring, &global_ai_resp_ring);
-        if (global_netd) |*netd| {
-            if (netd.stack) |st| {
-                global_tls_adapter.init(st);
-                aid_inst.setTlsAdapter(&global_tls_adapter);
-            }
+        if (abi_mod.net_abi.getStack()) |st| {
+            global_tls_adapter.init(st);
+            aid_inst.setTlsAdapter(&global_tls_adapter);
         }
     }
     if (ptype == .mock) {
@@ -322,9 +295,7 @@ fn initP2pDaemon(allocator: std.mem.Allocator) void {
         for (vdev.mac, 0..) |m, i| seed[i] ^= m;
     }
     abi_mod.p2p_abi.initDaemon(allocator, seed, 8123) catch return;
-    if (global_netd) |*netd| {
-        netd.setUdpBeaconHandler(null, p2pBeaconBridge);
-    }
+    abi_mod.net_abi.setUdpBeaconHandler(p2pBeaconBridge);
     serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Noise/mTLS :8123)");
 }
 
@@ -808,7 +779,6 @@ fn createAbiContext(genesis: *actor_mod.Actor, ipc_ring: *ipc_mod.RingBuffer) ab
         .bundle_read_fn = bundleReadBridge,
         .bundle_list_fn = bundleListBridge,
         .current_actor_fn = getCurrentActorBridge,
-        .net_stack = if (global_netd != null) global_netd.?.stack else null,
         .frame_info_fn = frameInfoBridge,
         .irq_ack_fn = irqAckBridge,
         .dma_pin_fn = dmaPinBridge,
@@ -920,12 +890,9 @@ pub export fn kmain(boot_info: *const BootInfo) callconv(.c) noreturn {
 }
 
 fn broadcastP2pBeacon() usize {
-    const netd = &(global_netd orelse return 0);
-    const st = netd.stack orelse return 0;
     var beacon_buf: [74]u8 = undefined;
     const port = abi_mod.p2p_abi.formatOwnBeacon(&beacon_buf) orelse return 0;
-    st.sendUdpBroadcast(port, port, &beacon_buf) catch return 0;
-    return 1;
+    return abi_mod.net_abi.sendUdpBroadcast(port, &beacon_buf);
 }
 
 fn serviceWorker(ctx: ?*anyopaque) void {
@@ -933,7 +900,7 @@ fn serviceWorker(ctx: ?*anyopaque) void {
     var last_beacon_cycles: u64 = 0;
     while (true) {
         var work: usize = 0;
-        if (global_netd) |*netd| work += netd.poll();
+        work += abi_mod.net_abi.poll();
         const current_cycles = io.rdtsc();
         if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {
             last_beacon_cycles = current_cycles;

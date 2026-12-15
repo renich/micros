@@ -39,8 +39,6 @@ pub const fb_abi = @import("compositor/fb_abi.zig");
 pub const p2p_abi = @import("../userland/p2pd/p2p_abi.zig");
 pub const pkg_abi = @import("../userland/pkgd/pkg_abi.zig");
 const cap_mod = @import("cap/capability.zig");
-const net_stack_mod = @import("net/stack.zig");
-const NetworkStack = net_stack_mod.NetworkStack;
 
 pub const AbiContext = struct {
     registry: *ActorRegistry,
@@ -63,7 +61,6 @@ pub const AbiContext = struct {
     bundle_read_fn: ?*const fn (name: []const u8) ?[]const u8 = null,
     bundle_list_fn: ?*const fn (prefix: []const u8, out_buf: []u8) usize = null,
     current_actor_fn: ?*const fn () ?*Actor = null,
-    net_stack: ?*NetworkStack = null,
     frame_info_fn: ?*const fn (frame_idx: usize) ?u64 = null,
     irq_ack_fn: ?*const fn (irq: u8) void = null,
     dma_pin_fn: ?*const fn (virt_addr: usize, len_bytes: usize) ?u64 = null,
@@ -99,7 +96,7 @@ pub fn setContext(ctx: *AbiContext) void {
     active_ctx = ctx;
     storage_abi.caller_auth_fn = checkCallerAuthority;
     catalog_abi.setStorageContext(ctx.cas_put_fn, ctx.cas_get_fn, checkCallerAuthority);
-    net_abi.setNetworkContext(ctx.net_stack, checkCallerAuthority, getCallerActorId);
+    net_abi.setNetworkContext(net_abi.getStack(), checkCallerAuthority, getCallerActorId);
     cap_abi.setCapAbiContext(checkCallerAuthority, ctx.frame_info_fn, ctx.irq_ack_fn, ctx.dma_pin_fn);
     p2p_abi.setP2pContext(checkCallerAuthority);
     pkg_abi.setPkgContext(checkCallerAuthority);
