@@ -119,7 +119,7 @@ stub, and its trailing ``ud2`` is contained by the supervisor trap. The
 ``make check`` (``test-uefi``). An adversarial review hardened the
 boundary afterward: huge-page splitters, cloned-identity isolation,
 syscall flag/register hygiene, ELF validation, and Ring-3 teardown.
-Step 4 pilots landed for pkgd, p2pd, and storaged: ``src/libmicros/libmicros.zig``
+Step 4 pilots landed for pkgd, p2pd, storaged, and netd: ``src/libmicros/libmicros.zig``
 is the Ring-3 runtime (syscall wrappers, bounded bump arena,
 cooperative fiber scheduler over the SysV context switch). The pkgd
 pilot runs as a real Ring-3 ELF actor on it — registering a signed
@@ -129,14 +129,17 @@ The p2pd pilot likewise proves node identity derivation, beacon
 roundtrip, and peer-table invariants in Ring 3. The storaged pilot
 proves the pure CAS chunk core (BLAKE3 addressing, hex roundtrip,
 sector accounting, manifest validation including rejection) in
-Ring 3; device paths stay kernel-side until storage IPC lands. Capability-gated
+Ring 3; device paths stay kernel-side until storage IPC lands.
+The netd pilot proves the pure packet core (ARP build/parse and
+table, IPv4/UDP header roundtrips, UDP checksum verify, corrupted
+header rejection) in Ring 3; live queues stay kernel-side. Capability-gated
 ``ipc_send``/``ipc_recv`` syscalls (48-byte frames over per-actor
 MPSC inboxes) now give Ring-3 daemons a transport; both pilots
 report to the genesis supervisor inbox, drained by the service
-worker. The boot sentinel requires all three pilots' final yield
+worker. The boot sentinel requires all four pilots' final yield
 syscalls plus their contained terminations, so the gate cannot pass
 on the proof actor alone. Remaining for full Step 4 acceptance:
-pilots for netd, aid, and gopd; removing the six in-kernel
+pilots for aid and gopd; removing the six in-kernel
 daemon instantiations behind IPC bridges; userland drivers holding
 device tokens; and the retained-LOC ratchet to 4,665 (retained
 subset measures ~8,874 LOC today versus the 8,691 baseline; kernel
