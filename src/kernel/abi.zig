@@ -47,9 +47,6 @@ pub const AbiContext = struct {
     ipc_ring: ?*RingBuffer = null,
     supervisor_ctrl: ?*supervisor_mod.Supervisor = null,
     kbd_ctrl: ?*ps2_mod.Ps2Keyboard = null,
-    wm: ?*WindowManager = null,
-    canvas: ?*Canvas = null,
-    pointer: ?*PointerState = null,
     ai_inference_fn: ?*const fn (prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize = null,
     spawn_code_fn: ?*const fn (allocator: std.mem.Allocator, name: []const u8, source: []const u8) anyerror!u32 = null,
     cas_put_fn: ?*const fn (data: []const u8, out_hex: *[64]u8) anyerror!void = null,
@@ -102,9 +99,9 @@ pub fn setContext(ctx: *AbiContext) void {
     pkg_abi.setPkgContext(checkCallerAuthority);
 
     win_ctx = .{
-        .wm = ctx.wm,
-        .canvas = ctx.canvas,
-        .pointer = ctx.pointer,
+        .wm = window_abi.getWindowManager(),
+        .canvas = window_abi.getCanvas(),
+        .pointer = window_abi.getPointer(),
         .framebuffer = ctx.framebuffer,
         .supervisor_id = ctx.supervisor.id,
         .check_auth_fn = checkCallerAuthority,
@@ -700,10 +697,16 @@ test "ABI window and compositor native bindings" {
     var canvas = try Canvas.init(env.allocator, 640, 480, .rgb_888);
     defer canvas.deinit();
     var ptr = PointerState.init(640, 480);
-    env.ctx.wm = &wm;
-    env.ctx.canvas = &canvas;
-    env.ctx.pointer = &ptr;
     try env.activate();
+    var win_test_ctx = window_abi.WindowContext{
+        .wm = &wm,
+        .canvas = &canvas,
+        .pointer = &ptr,
+        .supervisor_id = env.supervisor.id,
+        .check_auth_fn = checkCallerAuthority,
+    };
+    window_abi.setWindowContext(&win_test_ctx);
+    defer window_abi.clearWindowContext();
 
     var create_args = [_]Value{ Value{ .string = "Terminal" }, Value{ .integer = 320 }, Value{ .integer = 240 }, Value{ .integer = 0 } };
     const win_id_val = try window_abi.nativeSysWindowCreate(&env.vm, &create_args);

@@ -12,6 +12,8 @@ const Canvas = compositor_mod.Canvas;
 const PointerState = compositor_mod.PointerState;
 const cap_mod = @import("../cap/capability.zig");
 const fb_mod = @import("../fb.zig");
+const gopd_mod = @import("../../userland/gopd/gopd.zig");
+const boot_info_mod = @import("../boot_info.zig");
 
 pub const WindowContext = struct {
     wm: ?*WindowManager = null,
@@ -21,6 +23,61 @@ pub const WindowContext = struct {
     supervisor_id: u32 = 0,
     check_auth_fn: ?*const fn (cap_type: cap_mod.CapType, rights: u16) bool = null,
 };
+
+var owned_daemon: ?gopd_mod.GopDaemon = null;
+var owned_fb: ?fb_mod.Framebuffer = null;
+
+/// Genesis CSpace object id for the framebuffer (assigned in kernel main).
+pub const FB_OBJECT_ID: u32 = 1;
+
+pub fn initDisplay(allocator: std.mem.Allocator, fb_info: boot_info_mod.FramebufferInfo) !void {
+    if (fb_info.base_addr == 0) return error.InvalidFramebuffer;
+    owned_fb = fb_mod.Framebuffer.init(fb_info);
+    const fb_cap = cap_mod.Capability{
+        .cap_type = .framebuffer,
+        .rights = cap_mod.Rights.WRITE | cap_mod.Rights.READ,
+        .object_id = FB_OBJECT_ID,
+        .data_addr = fb_info.base_addr,
+        .data_size = fb_info.size_bytes,
+    };
+    owned_daemon = try gopd_mod.GopDaemon.init(allocator, fb_info, fb_cap);
+}
+
+pub fn deinitDisplay() void {
+    if (owned_daemon) |*daemon| daemon.deinit();
+    owned_daemon = null;
+    owned_fb = null;
+}
+
+pub fn getFramebuffer() ?*fb_mod.Framebuffer {
+    if (owned_fb) |*fb| return fb;
+    return null;
+}
+
+pub fn getWindowManager() ?*WindowManager {
+    if (owned_daemon) |*daemon| return &daemon.wm;
+    return null;
+}
+
+pub fn getCanvas() ?*Canvas {
+    if (owned_daemon) |*daemon| return &daemon.canvas;
+    return null;
+}
+
+pub fn getPointer() ?*PointerState {
+    if (owned_daemon) |*daemon| return &daemon.pointer;
+    return null;
+}
+
+pub fn pollDisplayed() usize {
+    var daemon = &(owned_daemon orelse return 0);
+    if (!daemon.canvas.damage.isEmpty()) {
+        daemon.poll();
+        daemon.renderHyperTree();
+        return 1;
+    }
+    return 0;
+}
 
 var active_win_ctx: ?*WindowContext = null;
 
@@ -168,4 +225,19 @@ pub fn nativeSysPointerRead(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const py: i64 = @as(u16, @bitCast(@as(i16, @truncate(ptr.y))));
     const packed_coords = px | (py << 16);
     return Value{ .integer = packed_coords };
+}
+
+test "window abi display ownership fails closed offline" {
+    defer deinitDisplay();
+
+    try std.testing.expectEqual(@as(?*WindowManager, null), getWindowManager());
+    try std.testing.expectEqual(@as(?*Canvas, null), getCanvas());
+    try std.testing.expectEqual(@as(?*PointerState, null), getPointer());
+    try std.testing.expectEqual(@as(usize, 0), pollDisplayed());
+
+    const zero_info = std.mem.zeroes(boot_info_mod.FramebufferInfo);
+    try std.testing.expectError(error.InvalidFramebuffer, initDisplay(std.testing.allocator, zero_info));
+    try std.testing.expectEqual(@as(?*fb_mod.Framebuffer, null), getFramebuffer());
+    try std.testing.expectEqual(@as(?*WindowManager, null), getWindowManager());
+    try std.testing.expectEqual(@as(usize, 0), pollDisplayed());
 }

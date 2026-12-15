@@ -48,7 +48,6 @@ const catalog_root_mod = @import("storage/catalog_root.zig");
 const net_mod = @import("net.zig");
 const spki_mod = @import("net/spki.zig");
 const ai_mod = @import("ai.zig");
-const gopd_mod = @import("../userland/gopd/gopd.zig");
 const compositor_mod = @import("compositor.zig");
 const config = @import("config");
 const EMBEDDED_GENESIS_BUNDLE: []const u8 = @embedFile("genesis.mcb");
@@ -65,14 +64,9 @@ const GENESIS_CSPACE_CAPACITY: usize = 64;
 const GENESIS_PAGE_TABLE_ROOT: u64 = 0;
 
 var global_registry: actor_mod.ActorRegistry = actor_mod.ActorRegistry.init();
-var global_fb: ?fb_mod.Framebuffer = null;
-var global_canvas: ?compositor_mod.Canvas = null;
-var global_wm: ?compositor_mod.WindowManager = null;
-var global_pointer: ?compositor_mod.PointerState = null;
 var global_supervisor: ?supervisor_mod.Supervisor = null;
 var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
-var global_gopd: ?gopd_mod.GopDaemon = null;
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
 var global_sched: ?*fiber_mod.Scheduler = null;
 var global_virtio_blk: ?virtio_blk_mod.VirtioBlkDevice = null;
@@ -721,33 +715,23 @@ fn loadGenesisChunk(allocator: std.mem.Allocator, boot_info: *const BootInfo, ge
 
 fn initCompositor(allocator: std.mem.Allocator, fb_info: boot_info_mod.FramebufferInfo) void {
     if (fb_info.base_addr == 0) return;
-    global_fb = fb_mod.Framebuffer.init(fb_info);
-    const fb_cap = cap_mod.Capability{ .cap_type = .framebuffer, .rights = cap_mod.Rights.WRITE | cap_mod.Rights.READ, .object_id = 1, .data_addr = fb_info.base_addr, .data_size = fb_info.size_bytes };
-    global_gopd = gopd_mod.GopDaemon.init(allocator, fb_info, fb_cap) catch |err| blk: {
+    abi_mod.window_abi.initDisplay(allocator, fb_info) catch |err| {
         serial.writeString("[kernel] GopDaemon init failed: ");
         serial.writeString(@errorName(err));
         serial.writeString("\n");
-        break :blk null;
+        return;
     };
-    if (global_gopd) |*gopd| {
-        global_canvas = gopd.canvas;
-        global_wm = gopd.wm;
-        global_pointer = gopd.pointer;
-        serial.writeStatusOk("gopd", "Userland display server actor active (1280x800x32)");
-    }
+    serial.writeStatusOk("gopd", "Userland display server actor active (1280x800x32)");
 }
 
 fn createAbiContext(genesis: *actor_mod.Actor, ipc_ring: *ipc_mod.RingBuffer) abi_mod.AbiContext {
     return abi_mod.AbiContext{
         .registry = &global_registry,
         .supervisor = genesis,
-        .framebuffer = if (global_fb != null) &global_fb.? else null,
+        .framebuffer = abi_mod.window_abi.getFramebuffer(),
         .ipc_ring = ipc_ring,
         .supervisor_ctrl = if (global_supervisor != null) &global_supervisor.? else null,
         .kbd_ctrl = &global_kbd,
-        .wm = if (global_wm != null) &global_wm.? else null,
-        .canvas = if (global_canvas != null) &global_canvas.? else null,
-        .pointer = if (global_pointer != null) &global_pointer.? else null,
         .ai_inference_fn = abi_mod.ai_abi.dispatchPrompt,
         .spawn_code_fn = spawnActorFromCode,
         .cas_put_fn = casPutBridge,
@@ -860,7 +844,7 @@ pub export fn kmain(boot_info: *const BootInfo) callconv(.c) noreturn {
     sched.on_context_switch = onFiberContextSwitch;
     global_sched = &sched;
     const genesis_act_ctx = createGenesisContext(allocator, genesis, genesis_vm);
-    actor_lifecycle.init(&sched, &global_registry, if (global_fb != null) &global_fb.? else null, bundleReadBridge);
+    actor_lifecycle.init(&sched, &global_registry, abi_mod.window_abi.getFramebuffer(), bundleReadBridge);
     _ = sched.spawn(actor_lifecycle.actorThread, genesis_act_ctx) catch kernelPanic("fiber_spawn");
     _ = sched.spawn(serviceWorker, null) catch kernelPanic("service_spawn");
     sched.run();
@@ -888,13 +872,7 @@ fn serviceWorker(ctx: ?*anyopaque) void {
         }
         work += abi_mod.ai_abi.processClientIpc();
         work += abi_mod.storage_abi.processClientIpc();
-        if (global_gopd) |*gopd| {
-            if (!gopd.canvas.damage.isEmpty()) {
-                gopd.poll();
-                gopd.renderHyperTree();
-                work += 1;
-            }
-        }
+        work += abi_mod.window_abi.pollDisplayed();
         if (work == 0) io.pause();
         fiber_mod.yield();
     }

@@ -59,12 +59,9 @@ fn isGrandfathered(importer: []const u8, target: []const u8) bool {
 
 fn isKernelSideExemption(importer: []const u8, target: []const u8) bool {
     // Grandfathered legacy fiber daemon instantiations scheduled for M42 excision
-    if (std.mem.endsWith(u8, importer, "src/kernel/main.zig")) {
-        if (std.mem.indexOf(u8, target, "userland/gopd/gopd.zig") != null) return true;
-        // Notice: userland/pkgd/package.zig is NOT grandfathered (violating edge with teeth)
-        // Notice: storaged/p2pd/netd/aid exemptions removed from main in M42.1-M42.4 strikes;
-        // those daemons are owned by their ABI modules now.
-    }
+    // Notice: kernel/main.zig daemon exemptions exhausted in M42.5. Main imports no
+    // concrete daemon implementation; every daemon is owned by its ABI module.
+    // Notice: userland/pkgd/package.zig is NOT grandfathered (violating edge with teeth)
     if (std.mem.endsWith(u8, importer, "src/kernel/abi.zig")) {
         if (std.mem.indexOf(u8, target, "userland/p2pd/p2p_abi.zig") != null) return true;
         if (std.mem.indexOf(u8, target, "userland/pkgd/pkg_abi.zig") != null) return true;
@@ -74,6 +71,9 @@ fn isKernelSideExemption(importer: []const u8, target: []const u8) bool {
     }
     if (std.mem.endsWith(u8, importer, "src/kernel/net/net_abi.zig")) {
         if (std.mem.indexOf(u8, target, "userland/netd/netd.zig") != null) return true;
+    }
+    if (std.mem.endsWith(u8, importer, "src/kernel/compositor/window_abi.zig")) {
+        if (std.mem.indexOf(u8, target, "userland/gopd/gopd.zig") != null) return true;
     }
     if (std.mem.endsWith(u8, importer, "src/kernel/ai/ai_abi.zig")) {
         if (std.mem.indexOf(u8, target, "userland/aid/aid.zig") != null) return true;
@@ -389,6 +389,8 @@ test "checkBoundaryRule classifies grandfathered, unauthorized, and pkgd edges" 
     try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/kernel/main.zig", "../userland/netd/netd.zig").kind);
     try std.testing.expectEqual(EdgeVerdict.Kind.grandfathered, checkBoundaryRule("src/kernel/ai/ai_abi.zig", "../../userland/aid/aid.zig").kind);
     try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/kernel/main.zig", "../userland/aid/aid.zig").kind);
+    try std.testing.expectEqual(EdgeVerdict.Kind.grandfathered, checkBoundaryRule("src/kernel/compositor/window_abi.zig", "../../userland/gopd/gopd.zig").kind);
+    try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/kernel/main.zig", "../userland/gopd/gopd.zig").kind);
     try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/kernel/main.zig", "../userland/pkgd/package.zig").kind);
     try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/kernel/foo.zig", "../userland/bar/bar.zig").kind);
     try std.testing.expectEqual(EdgeVerdict.Kind.violation, checkBoundaryRule("src/macros/vm.zig", "../kernel/drivers/pci.zig").kind);
