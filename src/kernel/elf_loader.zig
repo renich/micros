@@ -31,6 +31,7 @@ pub const LoadedImage = struct {
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 0x3E;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
@@ -59,7 +60,11 @@ pub fn parseElf(elf: []const u8) !LoadedImage {
     if (elf.len < EHDR_SIZE + PHDR_SIZE) return error.TruncatedImage;
     if (elf[0] != 0x7F or elf[1] != 'E' or elf[2] != 'L' or elf[3] != 'F') return error.BadMagic;
     if (elf[4] != 2 or elf[5] != 1) return error.UnsupportedFormat;
-    if (rd16(elf, 16) != ET_EXEC or rd16(elf, 18) != EM_X86_64) return error.UnsupportedFormat;
+    // ET_DYN is accepted when PT_LOAD vaddrs are absolute (linked at a
+    // fixed high base): the loader maps vaddrs as-is either way, and PIC
+    // codegen avoids truncating 32S absolute relocations at high bases.
+    const etype = rd16(elf, 16);
+    if ((etype != ET_EXEC and etype != ET_DYN) or rd16(elf, 18) != EM_X86_64) return error.UnsupportedFormat;
     if (rd16(elf, 52) != EHDR_SIZE or rd16(elf, 54) != PHDR_SIZE) return error.UnsupportedFormat;
 
     const phoff = rd64(elf, 32);

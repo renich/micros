@@ -165,7 +165,10 @@ Execution follows the Milestone 42 roadmap in order: pkgd pilot
 (Stage 4, done), then p2pd, storaged, netd, aid, and gopd, gated on
 CR3 segregation, LSTAR dispatch, the CAS ELF loader, and the
 userland ``libmicros`` runtime. Each step keeps ``make check``
-green. This specification change is spec-first by decision: it
+green. The ``libmicros`` runtime and a Ring-3 pkgd pilot ELF have
+landed under this sequence; the six daemon excisions into Ring-3
+processes and the 4,665 retained-LOC ratchet remain open, so
+``SPEC-TECH-AGENT-001`` stays FAIL until they land. This specification change is spec-first by decision: it
 introduces no code movement and no new architectural edges, so the
 import baseline does not change here.
 

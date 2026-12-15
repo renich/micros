@@ -52,6 +52,7 @@ pub const probe_ladder = @import("kernel/drivers/probe_ladder.zig");
 pub const slot = @import("kernel/storage/slot.zig");
 
 test "kernel module tests" {
+    _ = @import("libmicros/libmicros.zig");
     _ = @import("kernel/cap/capability.zig");
     _ = @import("kernel/cap/cspace.zig");
     _ = @import("kernel/cap/consent.zig");

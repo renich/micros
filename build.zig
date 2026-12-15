@@ -81,6 +81,40 @@ pub fn build(b: *std.Build) void {
     kernel_options.addOption([]const u8, "gemini_api_key", ai_api_key);
     kernel_options.addOption(bool, "trial_canary", trial_canary);
 
+    // Ring-3 pkgd pilot (SPEC-TECH-AGENT-001 Step 4): freestanding ELF
+    // linked at the kernel-mandated user base, embedded into the kernel.
+    const ring3_target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+    const pkgd_ring3_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/pkgd/ring3_main.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    const libmicros_mod = b.createModule(.{
+        .root_source_file = b.path("src/libmicros/libmicros.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    pkgd_ring3_mod.addImport("libmicros", libmicros_mod);
+    pkgd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
+    pkgd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    const pkgd_ring3_exe = b.addExecutable(.{
+        .name = "pkgd-ring3",
+        .root_module = pkgd_ring3_mod,
+    });
+    // PIC at the high user base: Zig's x86_64 codegen still emits 32S
+    // absolute relocations for some accesses regardless of -mcmodel, and
+    // those truncate above the signed 2 GiB range (and every address
+    // below 4 GiB collides with present cloned identity leaves anyway).
+    // PIC uses RIP/GOT-relative addressing only, which is base-safe.
+    pkgd_ring3_exe.image_base = 0x600000000000;
+    b.installArtifact(pkgd_ring3_exe);
+
     // Stage 1 UEFI Bootloader (boot.efi)
     const uefi_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -94,6 +128,9 @@ pub fn build(b: *std.Build) void {
     boot_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     boot_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     boot_mod.addOptions("config", kernel_options);
+    boot_mod.addAnonymousImport("pkgd_ring3_elf", .{
+        .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
     const boot_exe = b.addExecutable(.{
         .name = "boot",
         .root_module = boot_mod,
@@ -114,6 +151,9 @@ pub fn build(b: *std.Build) void {
     kernel_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     kernel_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     kernel_mod.addOptions("config", kernel_options);
+    kernel_mod.addAnonymousImport("pkgd_ring3_elf", .{
+        .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
     const kernel_exe = b.addExecutable(.{
         .name = "kernel",
         .root_module = kernel_mod,
@@ -196,6 +236,9 @@ pub fn build(b: *std.Build) void {
     kernel_test_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     kernel_test_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     kernel_test_mod.addOptions("config", kernel_options);
+    kernel_test_mod.addAnonymousImport("pkgd_ring3_elf", .{
+        .root_source_file = pkgd_ring3_exe.getEmittedBin(),
+    });
     const kernel_test = b.addTest(.{
         .root_module = kernel_test_mod,
     });

@@ -874,6 +874,19 @@ fn broadcastP2pBeacon() usize {
     return abi_mod.net_abi.sendUdpBroadcast(port, &beacon_buf);
 }
 
+const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
+var pkgd_ring3_id: ?u32 = null;
+
+fn pkgdRing3Done() bool {
+    const id = pkgd_ring3_id orelse return false;
+    // Termination clears the registry slot and frees the Actor, so a
+    // missing slot after a successful spawn means the actor finished
+    // (contained exit). A live slot in faulted state also counts.
+    const act = global_registry.get(id) orelse return true;
+    defer act.release();
+    return act.state == .faulted or act.state == .terminated;
+}
+
 fn initRing3Proof() void {
     // endbr64; mov eax,14; syscall (yield 1); mov eax,1; syscall
     // (actor_count); cmpq $1,%rax; jge ok; ud2 (fail: return clobbered);
@@ -893,6 +906,15 @@ fn initRing3Proof() void {
     serial.writeString("[kernel] Ring-3 ELF actor spawned id=");
     serial.writeDec(id);
     serial.writeString("\n");
+    pkgd_ring3_id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "pkgd-ring3", pkgd_ring3_elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 pkgd spawn failed: ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return;
+    };
+    serial.writeString("[kernel] Ring-3 pkgd actor spawned id=");
+    serial.writeDec(pkgd_ring3_id.?);
+    serial.writeString("\n");
 }
 
 fn serviceWorker(ctx: ?*anyopaque) void {
@@ -906,7 +928,9 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             ring3_started = true;
             initRing3Proof();
         }
-        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 2) {
+        // Yield 3 is pkgd's final success syscall; require its contained
+        // termination too so an early trap cannot satisfy this gate.
+        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 3 and pkgdRing3Done()) {
             ring3_logged = true;
             serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
         }

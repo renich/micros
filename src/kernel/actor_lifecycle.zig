@@ -342,13 +342,16 @@ pub fn cleanupRing3Fiber(fib: *fiber_mod.Fiber) void {
 /// separate register operands can be allocated to RCX/R11 and clobber
 /// each other mid-template. Interrupts stay off across the RSP switch,
 /// and every other GPR plus DS/ES/FS/GS selectors are zeroed so no
-/// Ring-0 value leaks into Ring 3.
+/// Ring-0 value leaks into Ring 3. RFLAGS.IF is cleared for the whole
+/// Ring-3 residency (mirrored in syscall_entry.s): there is no async
+/// IRQ delivery to Ring 3 yet, and masking prevents preemption from
+/// clobbering live XMM state, which entry paths do not yet save.
 const RING3_TRANSITION =
     "cli\n" ++
     "movq %[ctx], %%rbx\n" ++
     std.fmt.comptimePrint("movq {d}(%%rbx), %%rcx\n", .{@offsetOf(Ring3ThreadContext, "entry")}) ++
     std.fmt.comptimePrint("movq {d}(%%rbx), %%rsp\n", .{@offsetOf(Ring3ThreadContext, "user_rsp")}) ++
-    "movq $0x202, %%r11\n" ++
+    "movq $0x2, %%r11\n" ++
     "xorq %%rax, %%rax\n" ++
     "xorq %%rbx, %%rbx\n" ++
     "xorq %%rdx, %%rdx\n" ++

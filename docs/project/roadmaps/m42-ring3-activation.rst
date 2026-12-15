@@ -119,8 +119,20 @@ stub, and its trailing ``ud2`` is contained by the supervisor trap. The
 ``make check`` (``test-uefi``). An adversarial review hardened the
 boundary afterward: huge-page splitters, cloned-identity isolation,
 syscall flag/register hygiene, ELF validation, and Ring-3 teardown.
-``libmicros`` runtime support remains future work; daemons still
-execute as cooperative fibers.
+Step 4 pilot landed: ``src/libmicros/libmicros.zig`` is the Ring-3
+runtime (syscall wrappers, bounded bump arena, cooperative fiber
+scheduler over the SysV context switch), and the pkgd pilot now runs
+as a real Ring-3 ELF actor on it — registering a signed package
+header (Ed25519 sign and verify in Ring 3), round-robining with a
+heartbeat task, then exiting under supervisor containment. The boot
+sentinel now requires pkgd's final yield syscall plus its contained
+termination, so the gate cannot pass on the proof actor alone.
+Remaining for full Step 4 acceptance: excising the six in-kernel
+daemon instantiations into Ring-3 processes, userland drivers
+holding device tokens, and the retained-LOC ratchet to 4,665 (the
+retained subset is unchanged by this strike; kernel growth is pilot
+glue only). Ring 3 runs with local interrupts masked (no async
+delivery yet; XMM state is not preserved across preemption).
 
 Measurement Appendix (Checker-Verified 2026-09-29)
 ---------------------------------------------------

@@ -30,10 +30,12 @@ micros_syscall_entry:
     popq %rbx
     popq %rbp
     # Sanitize saved RFLAGS (top of stack): keep arithmetic status bits
-    # CF|PF|AF|ZF|SF|OF (0x8D5) only, force IF=1. %rdi is dead here.
+    # CF|PF|AF|ZF|SF|OF (0x8D5) only, force IF=0. Ring 3 runs with local
+    # interrupts masked (no async delivery yet; XMM state is not saved
+    # across preemption). %rdi is dead here.
     movq (%rsp), %rdi
     andq $0x8D5, %rdi
-    orq $0x202, %rdi
+    orq $0x2, %rdi
     movq %rdi, (%rsp)
     popq %r11
     popq %rcx
