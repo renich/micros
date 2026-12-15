@@ -315,16 +315,16 @@ fn finishRing3Thread(act_ctx: *Ring3ThreadContext) void {
     const actor = act_ctx.actor;
     const actor_id = actor.id;
     const alloc = act_ctx.allocator;
-    // Refs: init=1 (registry) + 1 (this context). The fault path already
-    // released the context ref in markActorFaulted, so drop it here only
-    // when the count shows it still exists.
-    const refs = actor.ref_count.load(.acquire);
+    // Refcount ledger: registry owns one ref while registered, this
+    // context owns one. markActorFaulted is ref-neutral (its get/release
+    // pair cancels), so terminate drops the registry ref if still
+    // registered, and the unconditional release below drops ours exactly
+    // once. Never condition a second release on the refcount: a live
+    // caller's ref would be freed out from under it.
     if (global_registry) |reg| {
-        reg.terminate(alloc, actor_id) catch actor.release();
-    } else {
-        actor.release();
+        reg.terminate(alloc, actor_id) catch {};
     }
-    if (refs > 1) actor.release();
+    actor.release();
 }
 
 /// Scheduler termination hook entry: a CPU fault abandons the fiber frame,
@@ -357,6 +357,10 @@ const RING3_TRANSITION =
     "xorq %%r8, %%r8\n" ++
     "xorq %%r9, %%r9\n" ++
     "xorq %%r10, %%r10\n" ++
+    "xorq %%r12, %%r12\n" ++
+    "xorq %%r13, %%r13\n" ++
+    "xorq %%r14, %%r14\n" ++
+    "xorq %%r15, %%r15\n" ++
     "xorq %%rbp, %%rbp\n" ++
     "movw %%ax, %%ds\n" ++
     "movw %%ax, %%es\n" ++
@@ -367,6 +371,10 @@ const RING3_TRANSITION =
 fn enterRing3(act_ctx: *Ring3ThreadContext) void {
     // STAR supplies the user CS/SS selectors (0x2B/0x23). The
     // context-switch hook has already loaded this actor's PML4 into CR3.
+    // RBP is zeroed in the template but deliberately has no output
+    // constraint: pinning it alongside r12-r15 trips the UEFI allocator
+    // ("Interference usage of base pointer"), and SYSRET never returns
+    // control into this frame.
     const transition = RING3_TRANSITION;
     var d_rax: u64 = undefined;
     var d_rbx: u64 = undefined;
@@ -378,7 +386,10 @@ fn enterRing3(act_ctx: *Ring3ThreadContext) void {
     var d_r9: u64 = undefined;
     var d_r10: u64 = undefined;
     var d_r11: u64 = undefined;
-    var d_rbp: u64 = undefined;
+    var d_r12: u64 = undefined;
+    var d_r13: u64 = undefined;
+    var d_r14: u64 = undefined;
+    var d_r15: u64 = undefined;
     asm volatile (transition
         : [o_rax] "={rax}" (d_rax),
           [o_rbx] "={rbx}" (d_rbx),
@@ -390,10 +401,13 @@ fn enterRing3(act_ctx: *Ring3ThreadContext) void {
           [o_r9] "={r9}" (d_r9),
           [o_r10] "={r10}" (d_r10),
           [o_r11] "={r11}" (d_r11),
-          [o_rbp] "={rbp}" (d_rbp),
+          [o_r12] "={r12}" (d_r12),
+          [o_r13] "={r13}" (d_r13),
+          [o_r14] "={r14}" (d_r14),
+          [o_r15] "={r15}" (d_r15),
         : [ctx] "r" (act_ctx),
         : .{ .memory = true });
-    _ = .{ d_rax, d_rbx, d_rcx, d_rdx, d_rsi, d_rdi, d_r8, d_r9, d_r10, d_r11, d_rbp };
+    _ = .{ d_rax, d_rbx, d_rcx, d_rdx, d_rsi, d_rdi, d_r8, d_r9, d_r10, d_r11, d_r12, d_r13, d_r14, d_r15 };
 }
 
 pub fn ring3Thread(ctx: ?*anyopaque) void {

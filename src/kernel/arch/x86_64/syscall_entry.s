@@ -33,21 +33,18 @@ micros_syscall_entry:
     # CF|PF|AF|ZF|SF|OF (0x8D5) only, force IF=1. %rdi is dead here.
     movq (%rsp), %rdi
     andq $0x8D5, %rdi
-    orq $0x200, %rdi
+    orq $0x202, %rdi
     movq %rdi, (%rsp)
     popq %r11
     popq %rcx
-    # Full canonicality check on the return RIP: bits 47..63 must be a
-    # correct sign extension of bit 47 (CVE-2012-0217 class). Acceptance:
-    # arithmetic shift-right by 47 yields 0 (positive canonical) or -1
-    # with bit 47 set (negative canonical).
-    movq %rcx, %rax
-    sarq $47, %rax
+    # Lower-half canonicality check on the return RIP: bits 47..63 must
+    # all be zero (CVE-2012-0217 class). Higher-half RIPs are rejected:
+    # Ring-3 sysretq targets are userland addresses only. %rdi is dead
+    # scratch here; %rax still holds the syscall return value.
+    movq %rcx, %rdi
+    shrq $47, %rdi
+    testq %rdi, %rdi
     je .Lok_return
-    cmpq $-1, %rax
-    jne .Lbad_return
-    btq $47, %rcx
-    jc .Lok_return
 .Lbad_return:
     # Unrecoverable return state: restore GS and fault in Ring 0 so the
     # supervisor trap contains the actor instead of sysretq to a bad RIP.

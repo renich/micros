@@ -43,6 +43,14 @@ pub const CpuControlBlock = extern struct {
     in_syscall: u32 = 0,
 };
 
+// syscall_entry.s addresses this block through raw GS offsets; lock the
+// layout against drift (user_rsp 0, kernel_rsp 8, in_syscall 20).
+comptime {
+    std.debug.assert(@offsetOf(CpuControlBlock, "user_rsp") == 0);
+    std.debug.assert(@offsetOf(CpuControlBlock, "kernel_rsp") == 8);
+    std.debug.assert(@offsetOf(CpuControlBlock, "in_syscall") == 20);
+}
+
 pub var cpu_control_blocks: [smp.MAX_CORES]CpuControlBlock = [_]CpuControlBlock{.{}} ** smp.MAX_CORES;
 var syscall_stacks: [smp.MAX_CORES][16384]u8 align(4096) = undefined;
 pub var kernel_allocator: ?std.mem.Allocator = null;
@@ -129,6 +137,7 @@ pub fn initCore(core_id: u32) void {
     // NX support; setting it on a CPU without NX raises #GP at boot, and
     // inventing XD bits without NXE turns them into reserved-bit faults.
     nx_supported = cpuHasNx();
+    vmm.nx_enabled = nx_supported;
     const efer = io.rdmsr(io.MSR_EFER);
     var efer_val = efer | 1;
     if (nx_supported) efer_val |= @as(u64, 1) << 11;

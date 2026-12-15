@@ -1,5 +1,7 @@
 // Virtual Memory Manager (VMM) - 4-Level x86_64 Paging & HHDM
 // Enforces strict hardware address space separation between Ring 0 and Ring 3 actors.
+//
+// lint-waiver: file-length max=1 AGENTS.md Rule 1: one cohesive paging domain (split/clone/walk/teardown) plus mandate-colocated tests; fragmentation would scatter a single hardware abstraction
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -8,6 +10,8 @@ const pmm = @import("pmm.zig");
 pub const PAGE_PRESENT: u64 = 1 << 0;
 pub const PAGE_WRITABLE: u64 = 1 << 1;
 pub const PAGE_USER: u64 = 1 << 2;
+pub const PAGE_PWT: u64 = 1 << 3;
+pub const PAGE_PCD: u64 = 1 << 4;
 pub const PAGE_ACCESSED: u64 = 1 << 5;
 pub const PAGE_DIRTY: u64 = 1 << 6;
 pub const PAGE_HUGE: u64 = 1 << 7;
@@ -15,7 +19,16 @@ pub const PAGE_GLOBAL: u64 = 1 << 8;
 pub const PAGE_ANON: u64 = 1 << 9;
 pub const PAGE_MMIO: u64 = 1 << 10;
 pub const PAGE_PINNED: u64 = 1 << 11;
+/// PAT bit on 4 KiB PTEs (bit 7; same position as PS there, hence the
+/// distinct name) and on huge leaves (bit 12).
+pub const PAGE_PAT_4K: u64 = 1 << 7;
+pub const PAGE_PAT_HUGE: u64 = 1 << 12;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
+
+/// Set from syscall initCore when CPUID advertises NX and EFER.NXE was
+/// actually enabled. While false, mapPage/protectPage/splitters strip
+/// PAGE_NO_EXECUTE so it can never become a reserved-bit fault.
+pub var nx_enabled: bool = false;
 
 /// Physical-address field masks for huge leaves. On huge entries bit 12 is
 /// PAT, so the field ends at bit 30 (1 GiB PDPTE) or bit 21 (2 MiB PDE);
@@ -28,10 +41,36 @@ const PHYS_MASK_2M: u64 = 0x000F_FFFF_FFE0_0000;
 fn intermediateFlags(src: u64) u64 {
     return PAGE_PRESENT | PAGE_WRITABLE | (src & PAGE_USER);
 }
-/// Leaf bits that survive a huge-page split: permission and PAT bits only.
-/// Software bits (ANON/MMIO/PINNED) and reserved field bits never carry.
+/// Leaf bits that survive a huge-page split: permission, cache (PWT/PCD),
+/// and PAT bits only. Software bits (ANON/MMIO/PINNED) and reserved field
+/// bits never carry. Bit 12 stays in the allowlist for 1 GiB-to-2 MiB
+/// splits (PAT is bit 12 on both); the 2 MiB-to-4 KiB helper translates it.
 const LEAF_FLAG_ALLOWLIST: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
-    PAGE_ACCESSED | PAGE_DIRTY | PAGE_GLOBAL | PAGE_NO_EXECUTE | (1 << 12);
+    PAGE_PWT | PAGE_PCD | PAGE_ACCESSED | PAGE_DIRTY | PAGE_GLOBAL |
+    PAGE_NO_EXECUTE | PAGE_PAT_HUGE;
+
+/// Pure leaf computation for a 1 GiB PDPTE split: 2 MiB leaves stepping
+/// 2 MiB, PAGE_HUGE set, PAT (bit 12) and PWT/PCD preserved.
+fn split1GLeafEntry(src: u64, index: usize) u64 {
+    const base = src & PHYS_MASK_1G;
+    const flags = (src & LEAF_FLAG_ALLOWLIST) | PAGE_HUGE;
+    return (base + @as(u64, @intCast(index)) * 0x20_0000) | flags;
+}
+
+/// Pure leaf computation for a 2 MiB PDE split: 4 KiB leaves stepping
+/// 4 KiB. Huge PAT (bit 12) translates to 4 KiB PAT (bit 7) and must
+/// never copy onto bit 12, which is physical-address bit 12 on a PTE.
+fn split2MLeafEntry(src: u64, index: usize) u64 {
+    const base = src & PHYS_MASK_2M;
+    var flags = src & LEAF_FLAG_ALLOWLIST & ~PAGE_PAT_HUGE;
+    if ((src & PAGE_PAT_HUGE) != 0) flags |= PAGE_PAT_4K;
+    return (base + @as(u64, @intCast(index)) * 0x1000) | flags;
+}
+
+fn stripNxIfDisabled(entry: u64) u64 {
+    if (nx_enabled) return entry;
+    return entry & ~PAGE_NO_EXECUTE;
+}
 
 pub const PageTable = extern struct {
     entries: [512]u64,
@@ -76,12 +115,9 @@ fn splitHugePdptEntry(pml4_phys: u64, virt: u64) bool {
     const pdpt: *PageTable = @ptrFromInt((pml4e & PHYS_MASK) + hhdm_base);
     const pdpte = &pdpt.entries[(virt >> 30) & 0x1FF];
     if ((pdpte.* & PAGE_PRESENT) == 0 or (pdpte.* & PAGE_HUGE) == 0) return true;
-    const base = pdpte.* & PHYS_MASK_1G;
     const pd_phys = pmm.allocPage() orelse return false;
     const pd: *PageTable = @ptrFromInt(pd_phys + hhdm_base);
-    // 512 2 MiB leaves stepping 2 MiB, PAGE_HUGE set on every leaf.
-    const leaf_keep = (pdpte.* & LEAF_FLAG_ALLOWLIST) | PAGE_HUGE;
-    for (0..512) |i| pd.entries[i] = (base + i * 0x20_0000) | leaf_keep;
+    for (0..512) |i| pd.entries[i] = stripNxIfDisabled(split1GLeafEntry(pdpte.*, i));
     pdpte.* = pd_phys | intermediateFlags(pdpte.*);
     invalidateTlb(virt);
     return true;
@@ -101,12 +137,9 @@ fn splitHugePdEntry(pml4_phys: u64, virt: u64) bool {
     const pd: *PageTable = @ptrFromInt((pdpte2 & PHYS_MASK) + hhdm_base);
     const pde = &pd.entries[(virt >> 21) & 0x1FF];
     if ((pde.* & PAGE_PRESENT) == 0 or (pde.* & PAGE_HUGE) == 0) return true;
-    const base = pde.* & PHYS_MASK_2M;
     const pt_phys = pmm.allocPage() orelse return false;
     const pt: *PageTable = @ptrFromInt(pt_phys + hhdm_base);
-    // 512 4 KiB leaves stepping 4 KiB; PAGE_HUGE excluded by allowlist.
-    const leaf_keep = pde.* & LEAF_FLAG_ALLOWLIST;
-    for (0..512) |i| pt.entries[i] = (base + i * 0x1000) | leaf_keep;
+    for (0..512) |i| pt.entries[i] = stripNxIfDisabled(split2MLeafEntry(pde.*, i));
     pde.* = pt_phys | intermediateFlags(pde.*);
     invalidateTlb(virt);
     return true;
@@ -126,7 +159,8 @@ pub fn mapPage(pml4_phys: u64, virt: u64, phys: u64, flags: u64) bool {
     // outside the named software/hardware flag set (no phys-field bits).
     const allowed = flags & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER | PAGE_ANON |
         PAGE_MMIO | PAGE_PINNED | PAGE_GLOBAL | PAGE_NO_EXECUTE);
-    const eff_flags = if ((allowed & PAGE_MMIO) != 0) (allowed & ~PAGE_ANON) else allowed;
+    // Central NX gate: without EFER.NXE the XD bit is reserved and faults.
+    const eff_flags = stripNxIfDisabled(if ((allowed & PAGE_MMIO) != 0) (allowed & ~PAGE_ANON) else allowed);
     const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
 
     const pdpt = getOrCreateSubtable(pml4, (virt >> 39) & 0x1FF, eff_flags) orelse return false;
@@ -206,8 +240,11 @@ pub fn unmapExtent(virt: u64, size: usize) bool {
 /// physical base plus in-page offset, permission bits only (PAT bit 12
 /// excluded so it cannot fold into the offset low bits).
 fn hugeLeafEntry(entry: u64, phys_mask: u64, virt: u64, offset_mask: u64) u64 {
-    const phys = (entry & phys_mask) | (virt & offset_mask);
-    const flags = entry & LEAF_FLAG_ALLOWLIST & ~@as(u64, 1 << 12);
+    // Mask the in-page offset to whole 4 KiB steps: low 12 bits of virt
+    // are byte offsets and must never OR into the synthesized leaf flags.
+    const offset = (virt & offset_mask) & ~@as(u64, 0xFFF);
+    const phys = (entry & phys_mask) | offset;
+    const flags = entry & LEAF_FLAG_ALLOWLIST & ~PAGE_PAT_HUGE;
     return phys | flags;
 }
 
@@ -313,6 +350,7 @@ pub fn protectPage(pml4_phys: u64, virt: u64, prot: usize) bool {
     } else {
         pte |= PAGE_NO_EXECUTE;
     }
+    pte = stripNxIfDisabled(pte);
     pt.entries[pt_idx] = pte;
     invalidateTlb(virt);
     return true;
@@ -747,6 +785,10 @@ test "vmm pageTableEntry synthesizes 2MiB huge leaf address" {
     try std.testing.expectEqual(@as(u64, 0x402000), leaf & PHYS_MASK);
     try std.testing.expect((leaf & PAGE_USER) != 0);
     try std.testing.expect((leaf & PAGE_HUGE) == 0);
+    // Non-page-aligned query: byte offset 0x123 must not OR into flags.
+    const unaligned = pageTableEntry(@intFromPtr(&pml4), 0x400000 + 0x123);
+    try std.testing.expectEqual(@as(u64, 0x400000), unaligned & PHYS_MASK);
+    try std.testing.expectEqual(@as(u64, 0x7), unaligned & 0xFFF);
 }
 
 test "vmm allowUserAccess rejects huge intermediate entries" {
@@ -781,6 +823,56 @@ test "vmm rangeIsUserAccessible requires USER at every level" {
     try std.testing.expect(!rangeIsUserAccessible(root, 0x200000, 8192));
 }
 
+test "vmm split1GLeafEntry preserves PAT bit12 and cache bits" {
+    const src = @as(u64, 0x4000_0000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
+        PAGE_HUGE | PAGE_PWT | PAGE_PCD | PAGE_PAT_HUGE | PAGE_NO_EXECUTE | PAGE_ANON;
+    const leaf0 = split1GLeafEntry(src, 0);
+    try std.testing.expectEqual(@as(u64, 0x4000_0000), leaf0 & PHYS_MASK_1G);
+    try std.testing.expect((leaf0 & PAGE_HUGE) != 0);
+    try std.testing.expect((leaf0 & PAGE_PAT_HUGE) != 0);
+    try std.testing.expect((leaf0 & (PAGE_PWT | PAGE_PCD)) == (PAGE_PWT | PAGE_PCD));
+    try std.testing.expect((leaf0 & PAGE_ANON) == 0);
+    const leaf1 = split1GLeafEntry(src, 1);
+    try std.testing.expectEqual(@as(u64, 0x4000_0000 + 0x20_0000), leaf1 & PHYS_MASK_2M);
+}
+
+test "vmm split2MLeafEntry translates PAT bit12 to bit7 without aliasing" {
+    const src = @as(u64, 0x20_0000) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER |
+        PAGE_HUGE | PAGE_PWT | PAGE_PCD | PAGE_PAT_HUGE | PAGE_NO_EXECUTE;
+    const leaf0 = split2MLeafEntry(src, 0);
+    try std.testing.expectEqual(@as(u64, 0x20_0000), leaf0 & PHYS_MASK);
+    try std.testing.expect((leaf0 & PAGE_PAT_HUGE) == 0);
+    try std.testing.expect((leaf0 & PAGE_PAT_4K) != 0);
+    try std.testing.expect((leaf0 & (PAGE_PWT | PAGE_PCD)) == (PAGE_PWT | PAGE_PCD));
+    try std.testing.expect((leaf0 & PAGE_NO_EXECUTE) != 0);
+    const leaf2 = split2MLeafEntry(src, 2);
+    try std.testing.expectEqual(@as(u64, 0x20_2000), leaf2 & PHYS_MASK);
+    const no_pat = split2MLeafEntry(src & ~PAGE_PAT_HUGE, 0);
+    try std.testing.expect((no_pat & PAGE_PAT_4K) == 0);
+}
+
+test "vmm mapPage strips NX while nx_enabled is false" {
+    var pml4 align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pdpt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pd align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    var pt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
+    const saved_hhdm = hhdm_base;
+    const saved_nx = nx_enabled;
+    defer hhdm_base = saved_hhdm;
+    defer nx_enabled = saved_nx;
+    hhdm_base = 0;
+    const root = @intFromPtr(&pml4);
+    pml4.entries[0] = @intFromPtr(&pdpt) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pdpt.entries[0] = @intFromPtr(&pd) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    pd.entries[1] = @intFromPtr(&pt) | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER;
+    nx_enabled = false;
+    try std.testing.expect(mapPage(root, 0x200000, 0x9000, PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_ANON | PAGE_NO_EXECUTE));
+    try std.testing.expect((pt.entries[0] & PAGE_NO_EXECUTE) == 0);
+    nx_enabled = true;
+    try std.testing.expect(mapPage(root, 0x200000, 0x9000, PAGE_PRESENT | PAGE_USER | PAGE_WRITABLE | PAGE_ANON | PAGE_NO_EXECUTE));
+    try std.testing.expect((pt.entries[0] & PAGE_NO_EXECUTE) != 0);
+}
+
 test "vmm protectPage modifies W^X permission flags on leaf PTE" {
     var pml4 align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
     var pdpt align(4096) = PageTable{ .entries = [_]u64{0} ** 512 };
@@ -797,6 +889,9 @@ test "vmm protectPage modifies W^X permission flags on leaf PTE" {
     const pt_phys = @intFromPtr(&pt);
 
     const test_virt: u64 = 0x0000_0000_4000_0000;
+    const saved_nx = nx_enabled;
+    defer nx_enabled = saved_nx;
+    nx_enabled = true;
     const pml4_idx = (test_virt >> 39) & 0x1FF;
     const pdpt_idx = (test_virt >> 30) & 0x1FF;
     const pd_idx = (test_virt >> 21) & 0x1FF;

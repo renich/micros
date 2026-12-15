@@ -875,7 +875,11 @@ fn broadcastP2pBeacon() usize {
 }
 
 fn initRing3Proof() void {
-    const code = [_]u8{ 0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B };
+    // endbr64; mov eax,14; syscall (yield 1); mov eax,1; syscall
+    // (actor_count); cmpq $1,%rax; jge ok; ud2 (fail: return clobbered);
+    // ok: push %rax; pop %rcx (exercise user stack); mov eax,14;
+    // syscall (yield 2); ud2 (contained by supervisor trap).
+    const code = [_]u8{ 0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0x48, 0x83, 0xF8, 0x01, 0x7D, 0x02, 0x0F, 0x0B, 0x50, 0x59, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B };
     var elf_buf: [4096]u8 = undefined;
     // Load address sits far above the UEFI identity RAM window: mapping
     // over a cloned supervisor leaf is rejected as a collision.

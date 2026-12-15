@@ -32,6 +32,9 @@ pub const AiContext = struct {
 
 var owned_daemon: ?aid_mod.AiDaemon = null;
 var owned_tls_adapter: tls_stream_mod.TcpStreamAdapter = undefined;
+/// Stack the TLS adapter is currently bound to. Adapter init resets any
+/// in-flight TLS session, so refresh must rebind only on stack change.
+var bound_stack: @TypeOf(net_abi_mod.getStack()) = null;
 var owned_req_ring = ring_mod.SpscRingBuffer.init();
 var owned_resp_ring = ring_mod.SpscRingBuffer.init();
 
@@ -47,14 +50,12 @@ pub fn initDaemon(allocator: std.mem.Allocator, cfg: ai_mod.provider.ProviderCon
     owned_daemon = aid_mod.AiDaemon.init(allocator, cfg, net_abi_mod.getOwnedDaemon(), ipc_cap);
     const daemon = &(owned_daemon orelse return);
     daemon.setRings(&owned_req_ring, &owned_resp_ring);
-    if (net_abi_mod.getStack()) |st| {
-        owned_tls_adapter.init(st);
-        daemon.setTlsAdapter(&owned_tls_adapter);
-    }
+    refreshNetRefs(daemon);
 }
 
 pub fn deinitDaemon() void {
     owned_daemon = null;
+    bound_stack = null;
 }
 
 pub fn getOwnedDaemon() ?*aid_mod.AiDaemon {
@@ -68,10 +69,17 @@ pub fn getOwnedDaemon() ?*aid_mod.AiDaemon {
 fn refreshNetRefs(daemon: *aid_mod.AiDaemon) void {
     daemon.net_daemon = net_abi_mod.getOwnedDaemon();
     if (net_abi_mod.getStack()) |st| {
-        owned_tls_adapter.init(st);
+        // Rebind only when the stack identity changed (or first bind).
+        // Unconditional init would wipe tls_client/connected and stream
+        // offsets on every serviceWorker tick mid-handshake.
+        if (daemon.tls_adapter == null or bound_stack != @as(@TypeOf(bound_stack), st)) {
+            owned_tls_adapter.init(st);
+            bound_stack = st;
+        }
         daemon.tls_adapter = &owned_tls_adapter;
     } else {
         daemon.tls_adapter = null;
+        bound_stack = null;
     }
 }
 
