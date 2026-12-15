@@ -360,12 +360,24 @@ test "MpscRingBuffer lock-free concurrent multi-producer FIFO ordering" {
 /// Ring-3 pkgd daemon actor id, published by ring3_pilots at spawn.
 pub var pkgd_daemon_id: ?u32 = null;
 
+/// Ring-3 p2pd daemon actor id, published by ring3_pilots at spawn.
+pub var p2pd_daemon_id: ?u32 = null;
+
+/// Dedicated bridge mailbox actor id (ring3_pilots spawns it first).
+/// Bridge replies go here so the genesis supervisor drain (slot 0)
+/// never competes with bridge polls for the same inbox.
+pub var bridge_actor_id: ?u32 = null;
+
 pub fn sendToActor(dest: u32, payload: []const u8) bool {
     return syscall.kernelSendIpc(dest, payload);
 }
 
 pub fn recvForCaller(frame: *MessageFrame) bool {
     return syscall.kernelRecvIpcForCurrent(frame);
+}
+
+pub fn recvFromSlot(id: u32, frame: *MessageFrame) bool {
+    return syscall.popActorIpc(id, frame);
 }
 
 pub fn callerActorId() ?u32 {

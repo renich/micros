@@ -271,18 +271,11 @@ fn p2pBeaconBridge(ctx: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void {
 }
 
 fn initP2pDaemon(allocator: std.mem.Allocator) void {
-    var seed = [_]u8{0} ** 32;
-    for (0..4) |chunk_idx| {
-        const ent = io.getEntropy64(0x5032_505F_5345_4544 +% @as(u64, @intCast(chunk_idx)));
-        const ent_bytes: [8]u8 = @bitCast(ent);
-        @memcpy(seed[chunk_idx * 8 .. (chunk_idx + 1) * 8], &ent_bytes);
-    }
-    if (global_virtio_net) |vdev| {
-        for (vdev.mac, 0..) |m, i| seed[i] ^= m;
-    }
-    abi_mod.p2p_abi.initDaemon(allocator, seed, 8123) catch return;
+    _ = allocator;
+    // Daemon excised to Ring 3 (ring3_pilots); the kernel only forwards
+    // UDP beacons to it and formats its beacon bytes for broadcast.
     abi_mod.net_abi.setUdpBeaconHandler(p2pBeaconBridge);
-    serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Noise/mTLS :8123)");
+    serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Ring-3, Noise/mTLS :8123)");
 }
 
 fn initPackageDaemon() void {
@@ -887,7 +880,7 @@ fn broadcastP2pBeacon() usize {
     return abi_mod.net_abi.sendUdpBroadcast(port, &beacon_buf);
 }
 
-fn initRing3Proof() void {
+fn spawnProofActor() bool {
     // endbr64; mov eax,14; syscall (yield 1); mov eax,1; syscall
     // (actor_count); cmpq $1,%rax; jge ok; ud2 (fail: return clobbered);
     // ok: push %rax; pop %rcx (exercise user stack); mov eax,14;
@@ -896,44 +889,63 @@ fn initRing3Proof() void {
     var elf_buf: [4096]u8 = undefined;
     // Load address sits far above the UEFI identity RAM window: mapping
     // over a cloned supervisor leaf is rejected as a collision.
-    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x0000_6000_0000_0000) catch return;
+    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x0000_6000_0000_0000) catch return false;
     const id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "ring3proof", elf) catch |err| {
         serial.writeString("[kernel] Ring-3 proof spawn failed: ");
         serial.writeString(@errorName(err));
         serial.writeString("\n");
-        return;
+        return false;
     };
     serial.writeString("[kernel] Ring-3 ELF actor spawned id=");
     serial.writeDec(id);
     serial.writeString("\n");
+    return true;
+}
+
+fn initRing3Proof() void {
+    if (!spawnProofActor()) return;
     ring3_pilots.spawnAll(global_kernel_allocator);
+}
+
+const Ring3Watch = struct {
+    started: bool = false,
+    logged: bool = false,
+    pkg_tried: bool = false,
+    p2p_tried: bool = false,
+};
+
+fn ring3Supervision(watch: *Ring3Watch) void {
+    if (!watch.started) {
+        watch.started = true;
+        initRing3Proof();
+    }
+    // Yields 3..8 are the six pilots' final success syscalls; require
+    // all contained terminations (or serving-daemon readiness) too so
+    // an early trap in any pilot cannot satisfy this gate.
+    if (!watch.logged and syscall.ring3_yield_total.load(.monotonic) >= 8 and ring3_pilots.allDone()) {
+        watch.logged = true;
+        serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
+    }
+    ring3_pilots.drainGenesisIpc();
+    if (!watch.p2p_tried and ring3_pilots.p2pdReady()) {
+        watch.p2p_tried = true;
+        serial.writeString("[kernel] p2p bridge self-test: ");
+        serial.writeString(if (abi_mod.p2p_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+    }
+    if (!watch.pkg_tried and ring3_pilots.pkgdReady() and ring3_pilots.bulkDone()) {
+        watch.pkg_tried = true;
+        serial.writeString("[kernel] pkg bridge self-test: ");
+        serial.writeString(if (abi_mod.pkg_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+    }
 }
 
 fn serviceWorker(ctx: ?*anyopaque) void {
     _ = ctx;
     var last_beacon_cycles: u64 = 0;
-    var ring3_started = false;
-    var ring3_logged = false;
-    var pkg_bridge_tried = false;
+    var watch = Ring3Watch{};
     while (true) {
         var work: usize = 0;
-        if (!ring3_started) {
-            ring3_started = true;
-            initRing3Proof();
-        }
-        // Yields 3..8 are the six pilots' final success syscalls;
-        // require all contained terminations too so an early trap in
-        // any pilot cannot satisfy this gate.
-        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 8 and ring3_pilots.allDone()) {
-            ring3_logged = true;
-            serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
-        }
-        ring3_pilots.drainGenesisIpc();
-        if (!pkg_bridge_tried and ring3_pilots.pkgdReady() and ring3_pilots.bulkDone()) {
-            pkg_bridge_tried = true;
-            serial.writeString("[kernel] pkg bridge self-test: ");
-            serial.writeString(if (abi_mod.pkg_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
-        }
+        ring3Supervision(&watch);
         work += abi_mod.net_abi.poll();
         const current_cycles = io.rdtsc();
         if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {

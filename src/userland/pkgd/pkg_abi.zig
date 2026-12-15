@@ -36,6 +36,11 @@ fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
     return false;
 }
 
+fn recvBridgeFrame(frame: *ring_mod.MessageFrame) bool {
+    if (ring_mod.bridge_actor_id) |bid| return ring_mod.recvFromSlot(bid, frame);
+    return ring_mod.recvForCaller(frame);
+}
+
 var req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
 
 const BridgeReply = struct {
@@ -45,7 +50,7 @@ const BridgeReply = struct {
 
 fn bridgeCall(kind: u8, data: []const u8, out: *[44]u8) ?BridgeReply {
     const dest = ring_mod.pkgd_daemon_id orelse return null;
-    const caller_id = ring_mod.callerActorId() orelse return null;
+    const caller_id = ring_mod.bridge_actor_id orelse ring_mod.callerActorId() orelse return null;
     if (data.len > 43) return null;
     const req_id = req_counter.fetchAdd(1, .monotonic);
     var payload: [48]u8 = undefined;
@@ -59,7 +64,7 @@ fn bridgeCall(kind: u8, data: []const u8, out: *[44]u8) ?BridgeReply {
     var attempts: usize = 0;
     while (attempts < 2000) : (attempts += 1) {
         var frame: ring_mod.MessageFrame = undefined;
-        if (ring_mod.recvForCaller(&frame)) {
+        if (recvBridgeFrame(&frame)) {
             const n: usize = @min(frame.payload_len, 48);
             const p = frame.payload[0..n];
             if (p.len >= 4 and p[0] == kind and le16(p[1..3]) == req_id) {

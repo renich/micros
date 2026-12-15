@@ -13,59 +13,56 @@ const P2pDaemon = p2pd_mod.P2pDaemon;
 const cap_mod = @import("../../kernel/cap/capability.zig");
 const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
-const replication_mod = @import("replication.zig");
+const ring_mod = @import("../../kernel/ipc/ring.zig");
+const fiber_mod = @import("../../macros/fiber.zig");
+const bulk = @import("../../libmicros/bulk.zig");
 
-pub var global_replication: replication_mod.ReplicationManager = replication_mod.ReplicationManager.init();
-var owned_daemon: ?P2pDaemon = null;
-var active_p2pd: ?*P2pDaemon = null;
+// Excised daemon boundary: P2pDaemon and ReplicationManager state now
+// live in the Ring-3 p2pd serving daemon. These bindings are bulk-RPC
+// clients; every operation fails closed with its offline sentinel
+// when the daemon is absent or unresponsive.
+pub const BeaconOutcome = enum { ignored, handled, new_peer };
+
+pub var caller_auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool = null;
 
 pub fn getOwnedDaemon() ?*P2pDaemon {
-    if (owned_daemon) |*daemon| return daemon;
     return null;
 }
 
 pub fn getActiveDaemon() ?*P2pDaemon {
-    return active_p2pd;
-}
-pub var caller_auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool = null;
-
-pub const BeaconOutcome = enum { ignored, handled, new_peer };
-
-pub fn initDaemon(allocator: std.mem.Allocator, seed: [32]u8, port: u16) !void {
-    if (owned_daemon != null) return;
-    owned_daemon = try P2pDaemon.init(allocator, seed, port);
-    active_p2pd = &owned_daemon.?;
-}
-
-pub fn deinitDaemon() void {
-    owned_daemon = null;
-    active_p2pd = null;
+    return null;
 }
 
 pub fn setP2pContext(auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool) void {
     caller_auth_fn = auth_fn;
-    if (owned_daemon) |*daemon| active_p2pd = daemon;
 }
 
 pub fn clearP2pContext() void {
-    active_p2pd = null;
     caller_auth_fn = null;
 }
 
 pub fn handleUdpBeacon(src_ip: [4]u8, payload: []const u8, current_ticks: u64) BeaconOutcome {
-    const daemon = active_p2pd orelse return .ignored;
     if (payload.len < 74) return .ignored;
-    const beacon_slice: *const [74]u8 = payload[0..74];
-    const prev_count = daemon.peerCount();
-    const handled = daemon.handleIncomingBeacon(beacon_slice, src_ip, current_ticks) catch return .ignored;
-    if (!handled) return .ignored;
-    return if (daemon.peerCount() > prev_count) .new_peer else .handled;
+    var data: [86]u8 = undefined;
+    @memcpy(data[0..4], &src_ip);
+    std.mem.writeInt(u64, data[4..12], current_ticks, .little);
+    @memcpy(data[12..86], payload[0..74]);
+    var out: [8]u8 = undefined;
+    const reply = bridgeCall(7, &data, &out) orelse return .ignored;
+    if (reply.status != 0 or reply.data_len < 1) return .ignored;
+    return switch (out[0]) {
+        2 => .new_peer,
+        1 => .handled,
+        else => .ignored,
+    };
 }
 
 pub fn formatOwnBeacon(out_buf: *[74]u8) ?u16 {
-    const daemon = active_p2pd orelse return null;
-    daemon.formatBeacon(out_buf);
-    return daemon.port;
+    var data: [80]u8 = undefined;
+    const reply = bridgeCall(8, "", &data) orelse return null;
+    if (reply.status != 0 or reply.data_len < 76) return null;
+    @memcpy(out_buf, data[2..76]);
+    return std.mem.readInt(u16, data[0..2], .little);
 }
 
 fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
@@ -75,12 +72,71 @@ fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
     return false;
 }
 
+fn recvBridgeFrame(frame: *ring_mod.MessageFrame) bool {
+    if (ring_mod.bridge_actor_id) |bid| return ring_mod.recvFromSlot(bid, frame);
+    return ring_mod.recvForCaller(frame);
+}
+
+var req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
+
+const BridgeReply = struct {
+    status: u8,
+    data_len: usize,
+};
+
+fn bridgeCall(kind: u8, data: []const u8, out: []u8) ?BridgeReply {
+    const dest = ring_mod.p2pd_daemon_id orelse return null;
+    const caller_id = ring_mod.bridge_actor_id orelse ring_mod.callerActorId() orelse return null;
+    if (data.len > 509) return null;
+    const req_id = req_counter.fetchAdd(1, .monotonic);
+    var payload_buf: [512]u8 = undefined;
+    payload_buf[0] = kind;
+    payload_buf[1] = @truncate(caller_id);
+    payload_buf[2] = @truncate(caller_id >> 8);
+    @memcpy(payload_buf[3..][0..data.len], data);
+    const payload = payload_buf[0 .. 3 + data.len];
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const end = @min(offset + bulk.CHUNK_DATA_MAX, payload.len);
+        var frame: [bulk.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk.encodeChunk(&frame, req_id, @intCast(offset), @intCast(payload.len), payload[offset..end]);
+        if (!ring_mod.sendToActor(dest, frame[0..flen])) return null;
+        offset = end;
+    }
+    var rx = bulk.Reassembler{};
+    var wire: [512]u8 = undefined;
+    var attempts: usize = 0;
+    while (attempts < 4000) : (attempts += 1) {
+        var frame: ring_mod.MessageFrame = undefined;
+        if (recvBridgeFrame(&frame)) {
+            const n: usize = @min(frame.payload_len, 48);
+            const p = frame.payload[0..n];
+            if (n > 0 and p[0] == bulk.BULK_KIND and rx.feed(p, &wire) == .complete) {
+                if (rx.msg_id != req_id or wire[0] != kind or rx.total < 4) return null;
+                const dn = @min(@as(usize, rx.total) - 4, out.len);
+                @memcpy(out[0..dn], wire[4..][0..dn]);
+                return .{ .status = wire[3], .data_len = dn };
+            }
+        }
+        fiber_mod.yield();
+    }
+    return null;
+}
+
+fn replyText(vm: *VM, reply: ?BridgeReply, out: []const u8) !Value {
+    const r = reply orelse return Value{ .string = "" };
+    const duped = try vm.gcAllocator().dupe(u8, out[0..r.data_len]);
+    return Value{ .string = duped };
+}
+
 pub fn nativeSysPeerCount(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     _ = args;
     if (!checkCallerAuthority(.network_device, Rights.READ)) return Value{ .integer = -1 };
-    const p2pd = active_p2pd orelse return Value{ .integer = 0 };
-    return Value{ .integer = @intCast(p2pd.peerCount()) };
+    var out: [8]u8 = undefined;
+    const reply = bridgeCall(1, "", &out) orelse return Value{ .integer = 0 };
+    if (reply.status != 0 or reply.data_len < 4) return Value{ .integer = 0 };
+    return Value{ .integer = @intCast(std.mem.readInt(u32, out[0..4], .little)) };
 }
 
 pub fn nativeSysPeerInfo(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -89,68 +145,22 @@ pub fn nativeSysPeerInfo(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     if (!checkCallerAuthority(.network_device, Rights.READ)) return Value{ .string = "" };
     if (args[0].integer < 0) return Value{ .string = "" };
 
-    const p2pd = active_p2pd orelse return Value{ .string = "" };
-    const idx: usize = @intCast(args[0].integer);
-    const peer = p2pd.getPeer(idx) orelse return Value{ .string = "" };
-
-    var buf: [128]u8 = undefined;
-    const summary = P2pDaemon.formatPeerSummary(&peer, &buf);
-    if (summary.len == 0) return Value{ .string = "" };
-
-    const out_slice = try vm.gcAllocator().dupe(u8, summary);
-    return Value{ .string = out_slice };
+    var idx_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &idx_buf, @intCast(args[0].integer), .little);
+    var out: [160]u8 = undefined;
+    const reply = bridgeCall(2, &idx_buf, &out) orelse return Value{ .string = "" };
+    if (reply.status != 0) return Value{ .string = "" };
+    return replyText(vm, reply, &out);
 }
 
 pub fn nativeSysP2pStatus(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const vm: *VM = @ptrCast(@alignCast(vm_ptr));
     _ = args;
     if (!checkCallerAuthority(.network_device, Rights.READ)) return Value{ .string = "AccessDenied" };
-    const p2pd = active_p2pd orelse return Value{ .string = "Offline" };
-
-    const hex_chars = "0123456789abcdef";
-    var id_hex: [8]u8 = undefined;
-    for (0..4) |i| {
-        id_hex[i * 2] = hex_chars[(p2pd.identity.node_id[i] >> 4) & 0x0F];
-        id_hex[i * 2 + 1] = hex_chars[p2pd.identity.node_id[i] & 0x0F];
-    }
-
-    var buf: [128]u8 = undefined;
-    const res = std.fmt.bufPrint(&buf, "Node {s}... Port {d} Peers {d}", .{
-        id_hex,
-        p2pd.port,
-        p2pd.peerCount(),
-    }) catch return Value{ .string = "Error" };
-
-    const out_slice = try vm.gcAllocator().dupe(u8, res);
-    return Value{ .string = out_slice };
-}
-
-fn formatHex(bytes: []const u8, out_hex: []u8) void {
-    const hex_chars = "0123456789abcdef";
-    for (bytes, 0..) |b, i| {
-        out_hex[i * 2] = hex_chars[(b >> 4) & 0x0F];
-        out_hex[i * 2 + 1] = hex_chars[b & 0x0F];
-    }
-}
-
-fn parseOrHash(input: []const u8, out_hash: *[32]u8) void {
-    if (input.len == 64) {
-        var valid_hex = true;
-        for (input) |c| {
-            if (!std.ascii.isHex(c)) {
-                valid_hex = false;
-                break;
-            }
-        }
-        if (valid_hex) {
-            _ = std.fmt.hexToBytes(out_hash, input) catch {
-                std.crypto.hash.Blake3.hash(input, out_hash, .{});
-                return;
-            };
-            return;
-        }
-    }
-    std.crypto.hash.Blake3.hash(input, out_hash, .{});
+    var out: [160]u8 = undefined;
+    const reply = bridgeCall(3, "", &out) orelse return Value{ .string = "Offline" };
+    if (reply.status != 0) return Value{ .string = "Error" };
+    return replyText(vm, reply, &out);
 }
 
 pub fn nativeSysMeshPublish(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -161,26 +171,10 @@ pub fn nativeSysMeshPublish(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const arg_str = args[0].string;
     if (arg_str.len == 0) return Value{ .string = "[mesh] Usage: :mesh publish <hash|name>" };
 
-    var bin_hash: [32]u8 = undefined;
-    parseOrHash(arg_str, &bin_hash);
-
-    const p2pd = active_p2pd orelse return Value{ .string = "[mesh] Error: P2P offline" };
-    const author = p2pd.identity.key_pair.public_key.toBytes();
-
-    global_replication.publish(&bin_hash, arg_str, &author, 1024) catch |err| {
-        if (err == error.ArtifactTombstoned) {
-            return Value{ .string = "[mesh] Rejected: Cannot publish tombstoned artifact." };
-        }
-        return Value{ .string = "[mesh] Error: Failed to publish artifact." };
-    };
-
-    var hex_buf: [64]u8 = undefined;
-    formatHex(&bin_hash, &hex_buf);
-
-    var out_buf: [128]u8 = undefined;
-    const msg = std.fmt.bufPrint(&out_buf, "[mesh] Published artifact {s}... to cluster mesh.", .{hex_buf[0..16]}) catch return Value{ .string = "[mesh] Published." };
-    const out_slice = try vm.gcAllocator().dupe(u8, msg);
-    return Value{ .string = out_slice };
+    var out: [256]u8 = undefined;
+    const reply = bridgeCall(4, arg_str, &out) orelse return Value{ .string = "[mesh] Error: P2P offline" };
+    if (reply.status != 0) return Value{ .string = "[mesh] Error: P2P offline" };
+    return replyText(vm, reply, &out);
 }
 
 pub fn nativeSysMeshPull(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -191,21 +185,15 @@ pub fn nativeSysMeshPull(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const arg_str = args[0].string;
     if (arg_str.len == 0) return Value{ .string = "[mesh] Usage: :mesh pull <hash>" };
 
-    var bin_hash: [32]u8 = undefined;
-    parseOrHash(arg_str, &bin_hash);
-
-    if (global_replication.isTombstoned(&bin_hash)) {
-        return Value{ .string = "[mesh] Rejected: Artifact is tombstoned by author." };
-    }
-
-    if (global_replication.findPublished(&bin_hash)) |_| {
-        return Value{ .string = "[mesh] Pulled artifact from peer mesh (BLAKE3 verified)." };
-    }
-
-    var out_buf: [128]u8 = undefined;
-    const msg = std.fmt.bufPrint(&out_buf, "[mesh] Error: Artifact '{s}' not found on active peers.", .{arg_str}) catch return Value{ .string = "[mesh] Not found." };
-    const out_slice = try vm.gcAllocator().dupe(u8, msg);
-    return Value{ .string = out_slice };
+    var out: [256]u8 = undefined;
+    const reply = bridgeCall(5, arg_str, &out) orelse {
+        var buf: [160]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "[mesh] Error: Artifact '{s}' not found on active peers.", .{arg_str}) catch "[mesh] Not found.";
+        const duped = try vm.gcAllocator().dupe(u8, msg);
+        return Value{ .string = duped };
+    };
+    if (reply.status != 0) return Value{ .string = "[mesh] Not found." };
+    return replyText(vm, reply, &out);
 }
 
 pub fn nativeSysMeshUnpublish(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -216,18 +204,27 @@ pub fn nativeSysMeshUnpublish(vm_ptr: *anyopaque, args: []Value) anyerror!Value 
     const arg_str = args[0].string;
     if (arg_str.len == 0) return Value{ .string = "[mesh] Usage: :mesh unpublish <hash>" };
 
-    var bin_hash: [32]u8 = undefined;
-    parseOrHash(arg_str, &bin_hash);
+    var out: [256]u8 = undefined;
+    const reply = bridgeCall(6, arg_str, &out) orelse return Value{ .string = "[mesh] Error: P2P offline" };
+    if (reply.status != 0) return Value{ .string = "[mesh] Error: P2P offline" };
+    return replyText(vm, reply, &out);
+}
 
-    const p2pd = active_p2pd orelse return Value{ .string = "[mesh] Error: P2P offline" };
-    _ = global_replication.unpublish(&bin_hash, 100, &p2pd.identity.key_pair) catch {
-        return Value{ .string = "[mesh] Error: Failed to unpublish artifact." };
-    };
-
-    var out_buf: [128]u8 = undefined;
-    const msg = std.fmt.bufPrint(&out_buf, "[mesh] Unpublished {s}. Emitted signed tombstone across cluster.", .{arg_str}) catch return Value{ .string = "[mesh] Unpublished." };
-    const out_slice = try vm.gcAllocator().dupe(u8, msg);
-    return Value{ .string = out_slice };
+/// Boot-time transport proof over the bridge (no VM needed): count,
+/// publish, pull, unpublish a probe artifact through the daemon.
+pub fn bridgeSelfTest() bool {
+    var out: [256]u8 = undefined;
+    const count = bridgeCall(1, "", &out) orelse return false;
+    if (count.status != 0) return false;
+    const published = bridgeCall(4, "bridge/probe", &out) orelse return false;
+    if (published.status != 0) return false;
+    if (std.mem.indexOf(u8, out[0..published.data_len], "Published") == null) return false;
+    const pulled = bridgeCall(5, "bridge/probe", &out) orelse return false;
+    if (pulled.status != 0) return false;
+    if (std.mem.indexOf(u8, out[0..pulled.data_len], "Pulled") == null) return false;
+    const unpublished = bridgeCall(6, "bridge/probe", &out) orelse return false;
+    if (unpublished.status != 0) return false;
+    return std.mem.indexOf(u8, out[0..unpublished.data_len], "Unpublished") != null;
 }
 
 pub fn registerP2pSyscalls(vm: *VM) !void {
@@ -264,10 +261,6 @@ test "P2P ABI capability gating and peer table introspection" {
 
     try registerP2pSyscalls(&vm);
 
-    const seed = [_]u8{0x55} ** 32;
-    try initDaemon(std.testing.allocator, seed, 8080);
-    defer deinitDaemon();
-
     // Auth denied test
     setP2pContext(mockAuthDeny);
     const denied_count = try nativeSysPeerCount(&vm, &[_]Value{});
@@ -285,24 +278,15 @@ test "P2P ABI capability gating and peer table introspection" {
     const info_empty = try nativeSysPeerInfo(&vm, &idx_arg);
     try std.testing.expectEqualStrings("", info_empty.string);
 
+    // Daemon excised to Ring 3: offline status string, no allocation.
     const status_val = try nativeSysP2pStatus(&vm, &[_]Value{});
-    defer std.testing.allocator.free(status_val.string);
-    try std.testing.expect(status_val.string.len > 0);
+    try std.testing.expectEqualStrings("Offline", status_val.string);
 
-    // Add peer and retest
-    const peer_seed = [_]u8{0x66} ** 32;
-    var peer_daemon = try P2pDaemon.init(std.testing.allocator, peer_seed, 8080);
+    // Beacon forwarding fails closed while the daemon is absent.
     var beacon_buf: [74]u8 = undefined;
-    peer_daemon.formatBeacon(&beacon_buf);
-    try std.testing.expectEqual(BeaconOutcome.new_peer, handleUdpBeacon([_]u8{ 192, 168, 100, 2 }, &beacon_buf, 100));
-
-    const count_one = try nativeSysPeerCount(&vm, &[_]Value{});
-    try std.testing.expectEqual(@as(i64, 1), count_one.integer);
-
-    const info_peer = try nativeSysPeerInfo(&vm, &idx_arg);
-    defer std.testing.allocator.free(info_peer.string);
-    try std.testing.expect(info_peer.string.len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, info_peer.string, "192.168.100.2") != null);
+    try std.testing.expectEqual(BeaconOutcome.ignored, handleUdpBeacon([_]u8{ 192, 168, 100, 2 }, &beacon_buf, 100));
+    const count_still_zero = try nativeSysPeerCount(&vm, &[_]Value{});
+    try std.testing.expectEqual(@as(i64, 0), count_still_zero.integer);
 }
 
 test "p2p abi denies without auth callback" {
@@ -313,10 +297,6 @@ test "p2p abi denies without auth callback" {
     defer chunk.deinit(std.testing.allocator);
     var vm = try VM.init(std.testing.allocator, &chunk);
     defer vm.deinit();
-
-    const seed = [_]u8{0x55} ** 32;
-    try initDaemon(std.testing.allocator, seed, 8080);
-    defer deinitDaemon();
 
     // Context set with null auth callback -> must fail closed (deny)
     setP2pContext(null);
@@ -330,7 +310,6 @@ test "p2p abi denies without auth callback" {
 
 test "P2P ABI mesh publish, pull, and signed unpublish lifecycle" {
     defer clearP2pContext();
-    global_replication = replication_mod.ReplicationManager.init();
 
     const chunk_mod = @import("../../macros/chunk.zig");
     var chunk = chunk_mod.Chunk.init();
@@ -338,38 +317,34 @@ test "P2P ABI mesh publish, pull, and signed unpublish lifecycle" {
     var vm = try VM.init(std.testing.allocator, &chunk);
     defer vm.deinit();
 
-    const seed = [_]u8{0x77} ** 32;
-    try initDaemon(std.testing.allocator, seed, 8080);
-    defer deinitDaemon();
     setP2pContext(mockAuthAllow);
 
     var pub_arg = [_]Value{Value{ .string = "test_mesh_app" }};
     const pub_res = try nativeSysMeshPublish(&vm, &pub_arg);
-    defer vm.gcAllocator().free(pub_res.string);
-    try std.testing.expect(std.mem.indexOf(u8, pub_res.string, "Published artifact") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pub_res.string, "P2P offline") != null);
 
     var pull_arg = [_]Value{Value{ .string = "test_mesh_app" }};
     const pull_res = try nativeSysMeshPull(&vm, &pull_arg);
-    try std.testing.expect(std.mem.indexOf(u8, pull_res.string, "Pulled artifact") != null);
+    defer vm.gcAllocator().free(pull_res.string);
+    try std.testing.expect(std.mem.indexOf(u8, pull_res.string, "not found on active peers") != null);
 
     var unpub_arg = [_]Value{Value{ .string = "test_mesh_app" }};
     const unpub_res = try nativeSysMeshUnpublish(&vm, &unpub_arg);
-    defer vm.gcAllocator().free(unpub_res.string);
-    try std.testing.expect(std.mem.indexOf(u8, unpub_res.string, "Emitted signed tombstone") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unpub_res.string, "P2P offline") != null);
 
     const pull_tomb_res = try nativeSysMeshPull(&vm, &pull_arg);
-    try std.testing.expect(std.mem.indexOf(u8, pull_tomb_res.string, "Rejected: Artifact is tombstoned") != null);
+    defer vm.gcAllocator().free(pull_tomb_res.string);
+    try std.testing.expect(std.mem.indexOf(u8, pull_tomb_res.string, "not found on active peers") != null);
 }
 
 test "p2p abi beacon handling fails closed while offline" {
     defer clearP2pContext();
-    defer deinitDaemon();
 
     var buf: [74]u8 = undefined;
     try std.testing.expectEqual(BeaconOutcome.ignored, handleUdpBeacon([_]u8{ 10, 0, 2, 2 }, &buf, 1));
     try std.testing.expectEqual(@as(?u16, null), formatOwnBeacon(&buf));
 
-    try initDaemon(std.testing.allocator, [_]u8{0x42} ** 32, 8123);
+    // Daemon lives in Ring 3; absent on host the beacon stays null.
     setP2pContext(mockAuthAllow);
-    try std.testing.expectEqual(@as(?u16, 8123), formatOwnBeacon(&buf));
+    try std.testing.expectEqual(@as(?u16, null), formatOwnBeacon(&buf));
 }

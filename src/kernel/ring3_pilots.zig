@@ -25,6 +25,7 @@ var netd_id: ?u32 = null;
 var aid_id: ?u32 = null;
 var gopd_id: ?u32 = null;
 var pkgd_ready: bool = false;
+var p2pd_ready: bool = false;
 var bulk_done: bool = false;
 var bulk_rx = bulk.Reassembler{};
 var bulk_buf: [512]u8 = undefined;
@@ -63,8 +64,21 @@ fn pkgdDone() bool {
     return true;
 }
 
+fn p2pdDone() bool {
+    if (!p2pd_ready) return false;
+    const aid = p2pd_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
+}
+
+pub fn p2pdReady() bool {
+    return p2pd_ready;
+}
+
 pub fn allDone() bool {
-    return pkgdDone() and actorDone(p2pd_id) and
+    return pkgdDone() and p2pdDone() and
         actorDone(storaged_id) and actorDone(netd_id) and
         actorDone(aid_id) and actorDone(gopd_id);
 }
@@ -89,11 +103,15 @@ fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 
 /// Spawn every pilot in boot order, stopping at the first failure so
 /// the sentinel can never fire on a partial set.
 pub fn spawnAll(alloc: std.mem.Allocator) void {
+    const reg = actor_mod.active_registry orelse return;
+    const bridge_actor = reg.spawn(alloc, 0, "bridge", 16, 0) catch return;
+    ipc_ring.bridge_actor_id = bridge_actor.id;
     pkgd_id = spawnPilot("pkgd-ring3", pkgd_ring3_elf, alloc);
     if (pkgd_id == null) return;
     ipc_ring.pkgd_daemon_id = pkgd_id;
     p2pd_id = spawnPilot("p2pd-ring3", p2pd_ring3_elf, alloc);
     if (p2pd_id == null) return;
+    ipc_ring.p2pd_daemon_id = p2pd_id;
     storaged_id = spawnPilot("storaged-ring3", storaged_ring3_elf, alloc);
     if (storaged_id == null) return;
     netd_id = spawnPilot("netd-ring3", netd_ring3_elf, alloc);
@@ -123,6 +141,7 @@ pub fn drainGenesisIpc() void {
             continue;
         }
         if (std.mem.eql(u8, payload, "PKD3IPC!")) pkgd_ready = true;
+        if (std.mem.eql(u8, payload, "P2D3IPC!")) p2pd_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
         serial.writeString(payload);
         serial.writeString("\n");

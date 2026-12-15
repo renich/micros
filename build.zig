@@ -129,6 +129,13 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
     p2pd_ring3_mod.addImport("libmicros", libmicros_mod_p2pd);
+    const replication_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/p2pd/replication.zig"),
+        .target = ring3_target,
+        .optimize = .ReleaseSmall,
+        .pic = true,
+    });
+    p2pd_ring3_mod.addImport("replication", replication_mod);
     p2pd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
     p2pd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     const p2pd_ring3_exe = b.addExecutable(.{
