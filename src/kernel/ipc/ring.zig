@@ -3,6 +3,7 @@
 // Eradicates unstructured ASCII byte pipes in favor of 64-byte typed frames.
 
 const std = @import("std");
+const syscall = @import("../arch/x86_64/syscall.zig");
 
 pub const MessageType = enum(u16) {
     null_msg = 0x0000,
@@ -350,4 +351,25 @@ test "MpscRingBuffer lock-free concurrent multi-producer FIFO ordering" {
 
     try std.testing.expect(mpsc.isEmpty());
     try std.testing.expect(mpsc.pop() == null);
+}
+
+// --- Actor inbox client accessors ------------------------------------------
+// Whitelisted substrate boundary for userland bridges (arch-gate Rule 2):
+// in-kernel ABI clients reach daemon inboxes only through here.
+
+/// Ring-3 pkgd daemon actor id, published by ring3_pilots at spawn.
+pub var pkgd_daemon_id: ?u32 = null;
+
+pub fn sendToActor(dest: u32, payload: []const u8) bool {
+    return syscall.kernelSendIpc(dest, payload);
+}
+
+pub fn recvForCaller(frame: *MessageFrame) bool {
+    return syscall.kernelRecvIpcForCurrent(frame);
+}
+
+pub fn callerActorId() ?u32 {
+    const actor = syscall.getCallerActor() orelse return null;
+    defer actor.release();
+    return actor.id;
 }

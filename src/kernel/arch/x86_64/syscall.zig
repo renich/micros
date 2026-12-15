@@ -11,6 +11,7 @@ const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
 const vmm = @import("../../mem/vmm.zig");
 pub const ipc_mod = @import("../../ipc/ring.zig");
+const fiber_mod = @import("../../../macros/fiber.zig");
 const smp = @import("../../sched/smp.zig");
 const gdt = @import("gdt.zig");
 
@@ -173,6 +174,26 @@ pub fn popActorIpc(id: u32, frame: *ipc_mod.MessageFrame) bool {
     return true;
 }
 
+/// Kernel-fiber IPC send used by in-kernel ABI bridges to Ring-3
+/// daemons. Caller authority is enforced by the bridge before calling.
+pub fn kernelSendIpc(dest: u32, payload: []const u8) bool {
+    if (payload.len == 0 or payload.len > MAX_IPC_PAYLOAD) return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const dest_actor = reg.get(dest) orelse return false;
+    defer dest_actor.release();
+    const inbox = inboxFor(dest) orelse return false;
+    const seq = ipc_sequence.fetchAdd(1, .monotonic) +% 1;
+    const frame = ipc_mod.MessageFrame.init(.user_data, seq, payload);
+    return inbox.push(frame);
+}
+
+/// Kernel-fiber IPC receive for the currently scheduled actor.
+pub fn kernelRecvIpcForCurrent(frame: *ipc_mod.MessageFrame) bool {
+    const caller = getCallerActor() orelse return false;
+    defer releaseActorRef(caller);
+    return popActorIpc(caller.id, frame);
+}
+
 fn handleIpcSend(dest_id: u64, buf_ptr: u64, len: u64) i64 {
     if (!checkCallerAuthority(.actor_control, Rights.WRITE)) return -1;
     if (len == 0 or len > MAX_IPC_PAYLOAD) return -3;
@@ -214,6 +235,20 @@ fn handleIpcRecv(buf_ptr: u64, buf_len: u64) i64 {
     const user_dst: []u8 = @as([*]u8, @ptrFromInt(buf_ptr))[0..n];
     @memcpy(user_dst, frame.payload[0..n]);
     return @intCast(n);
+}
+
+/// Point the entry stub at a per-actor syscall stack. Required once
+/// yield_cpu can yield mid-dispatch: the shared per-core stack would
+/// collide when two Ring-3 actors interleave syscalls on one core.
+pub fn setActiveSyscallRsp(rsp: u64) void {
+    const core = smp.global_topology.getCurrentCore();
+    cpu_control_blocks[core.core_id].kernel_rsp = rsp;
+}
+
+pub fn defaultSyscallRsp() u64 {
+    const core = smp.global_topology.getCurrentCore();
+    const stack = &syscall_stacks[core.core_id];
+    return @intFromPtr(stack.ptr) + stack.len;
 }
 
 pub fn initCore(core_id: u32) void {
@@ -443,6 +478,24 @@ pub export fn kernelSyscallDispatch(
     return switch (sys_enum) {
         .yield_cpu => blk: {
             _ = ring3_yield_total.fetchAdd(1, .monotonic);
+            // Return the CPU to the kernel scheduler so long-lived
+            // Ring-3 daemons (IF-masked, no timer preemption) cannot
+            // starve other fibers. Mid-dispatch yield safety: each
+            // actor owns its syscall stack; the per-core CCB slots
+            // (user_rsp, in_syscall) and the GS swap state are saved
+            // across the yield so a nested syscall from another actor
+            // cannot invert GS or steal this actor's return stack.
+            if (!builtin.is_test) {
+                const core = smp.global_topology.getCurrentCore();
+                const ccb = &cpu_control_blocks[core.core_id];
+                const saved_user_rsp = ccb.user_rsp;
+                const saved_in_syscall = ccb.in_syscall;
+                asm volatile ("swapgs");
+                fiber_mod.yield();
+                asm volatile ("swapgs");
+                ccb.user_rsp = saved_user_rsp;
+                ccb.in_syscall = saved_in_syscall;
+            }
             break :blk @as(i64, 0);
         },
         .actor_count => blk: {

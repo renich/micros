@@ -72,6 +72,24 @@ pub fn ipcSend(dest_actor: u64, payload: []const u8) i64 {
     return raw(.ipc_send, dest_actor, @intFromPtr(payload.ptr), @intCast(payload.len), 0, 0);
 }
 
+pub const bulk = @import("bulk.zig");
+
+/// Send a bulk message (any length up to 65535) as numbered IPC chunks.
+/// Returns the total byte count sent, or a negative code on failure.
+pub fn sendBulk(dest_actor: u64, msg_id: u16, data: []const u8) i64 {
+    if (data.len == 0 or data.len > 0xFFFF) return -3;
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const end = @min(offset + bulk.CHUNK_DATA_MAX, data.len);
+        var frame: [bulk.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk.encodeChunk(&frame, msg_id, @intCast(offset), @intCast(data.len), data[offset..end]);
+        const sent = ipcSend(dest_actor, frame[0..flen]);
+        if (sent != @as(i64, @intCast(flen))) return -1;
+        offset = end;
+    }
+    return @intCast(data.len);
+}
+
 /// Receive the next queued payload into `buf`. Returns bytes copied,
 /// or -1 when the caller's inbox is empty.
 pub fn ipcRecv(buf: []u8) i64 {

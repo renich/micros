@@ -307,6 +307,10 @@ pub const Ring3ThreadContext = struct {
     entry: u64,
     user_rsp: u64,
     cleaned: bool = false,
+    // Per-actor kernel syscall stack, selected by the context-switch
+    // hook so yield_cpu can yield mid-dispatch without colliding
+    // with another Ring-3 actor's in-flight syscall on this core.
+    syscall_stack: [16384]u8 align(4096) = undefined,
 };
 
 fn finishRing3Thread(act_ctx: *Ring3ThreadContext) void {

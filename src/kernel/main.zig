@@ -319,6 +319,18 @@ fn onFiberContextSwitch(maybe_fib: ?*fiber_mod.Fiber) void {
     idt.current_actor_id = act_id;
     syscall.setActorId(act_id);
     if (!builtin.is_test) {
+        if (maybe_fib) |fib| {
+            if (fib.entry == actor_lifecycle.ring3Thread and fib.user_data != null) {
+                const r3_ctx: *actor_lifecycle.Ring3ThreadContext = @ptrCast(@alignCast(fib.user_data.?));
+                syscall.setActiveSyscallRsp(@intFromPtr(&r3_ctx.syscall_stack) + r3_ctx.syscall_stack.len);
+            } else {
+                syscall.setActiveSyscallRsp(syscall.defaultSyscallRsp());
+            }
+        } else {
+            syscall.setActiveSyscallRsp(syscall.defaultSyscallRsp());
+        }
+    }
+    if (!builtin.is_test) {
         if (pt_base != 0) {
             vmm.switchAddressSpace(pt_base);
         } else if (vmm.kernel_pml4_phys != 0 and vmm.readCr3() != vmm.kernel_pml4_phys) {
@@ -902,6 +914,7 @@ fn serviceWorker(ctx: ?*anyopaque) void {
     var last_beacon_cycles: u64 = 0;
     var ring3_started = false;
     var ring3_logged = false;
+    var pkg_bridge_tried = false;
     while (true) {
         var work: usize = 0;
         if (!ring3_started) {
@@ -916,6 +929,11 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
         }
         ring3_pilots.drainGenesisIpc();
+        if (!pkg_bridge_tried and ring3_pilots.pkgdReady() and ring3_pilots.bulkDone()) {
+            pkg_bridge_tried = true;
+            serial.writeString("[kernel] pkg bridge self-test: ");
+            serial.writeString(if (abi_mod.pkg_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+        }
         work += abi_mod.net_abi.poll();
         const current_cycles = io.rdtsc();
         if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {

@@ -8,6 +8,8 @@ const serial = @import("serial.zig");
 const actor_lifecycle = @import("actor_lifecycle.zig");
 const actor_mod = @import("actor.zig");
 const syscall = @import("arch/x86_64/syscall.zig");
+const bulk = @import("../libmicros/bulk.zig");
+const ipc_ring = @import("ipc/ring.zig");
 
 const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
 const p2pd_ring3_elf = @embedFile("p2pd_ring3_elf");
@@ -22,6 +24,10 @@ var storaged_id: ?u32 = null;
 var netd_id: ?u32 = null;
 var aid_id: ?u32 = null;
 var gopd_id: ?u32 = null;
+var pkgd_ready: bool = false;
+var bulk_done: bool = false;
+var bulk_rx = bulk.Reassembler{};
+var bulk_buf: [512]u8 = undefined;
 
 fn actorDone(id: ?u32) bool {
     const aid = id orelse return false;
@@ -34,8 +40,31 @@ fn actorDone(id: ?u32) bool {
     return act.state == .faulted or act.state == .terminated;
 }
 
+pub fn pkgdActorId() ?u32 {
+    return pkgd_id;
+}
+
+pub fn pkgdReady() bool {
+    return pkgd_ready;
+}
+
+pub fn bulkDone() bool {
+    return bulk_done;
+}
+
+fn pkgdDone() bool {
+    // pkgd is a long-lived serving daemon after its pilot proof: done
+    // means it reported readiness and is still registered alive.
+    if (!pkgd_ready) return false;
+    const aid = pkgd_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
+}
+
 pub fn allDone() bool {
-    return actorDone(pkgd_id) and actorDone(p2pd_id) and
+    return pkgdDone() and actorDone(p2pd_id) and
         actorDone(storaged_id) and actorDone(netd_id) and
         actorDone(aid_id) and actorDone(gopd_id);
 }
@@ -62,6 +91,7 @@ fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 
 pub fn spawnAll(alloc: std.mem.Allocator) void {
     pkgd_id = spawnPilot("pkgd-ring3", pkgd_ring3_elf, alloc);
     if (pkgd_id == null) return;
+    ipc_ring.pkgd_daemon_id = pkgd_id;
     p2pd_id = spawnPilot("p2pd-ring3", p2pd_ring3_elf, alloc);
     if (p2pd_id == null) return;
     storaged_id = spawnPilot("storaged-ring3", storaged_ring3_elf, alloc);
@@ -80,8 +110,21 @@ pub fn drainGenesisIpc() void {
     while (drained < 8 and syscall.popActorIpc(actor_mod.GENESIS_ACTOR_ID, &frame)) {
         drained += 1;
         const n: usize = @min(frame.payload_len, frame.payload.len);
+        const payload = frame.payload[0..n];
+        if (n > 0 and payload[0] == bulk.BULK_KIND) {
+            if (bulk_rx.feed(payload, &bulk_buf) == .complete) {
+                bulk_done = true;
+                serial.writeString("[kernel] IPC bulk genesis: ");
+                serial.writeDec(bulk_rx.total);
+                serial.writeString(" bytes id=");
+                serial.writeHex(bulk_rx.msg_id);
+                serial.writeString("\n");
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, payload, "PKD3IPC!")) pkgd_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
-        serial.writeString(frame.payload[0..n]);
+        serial.writeString(payload);
         serial.writeString("\n");
     }
 }
