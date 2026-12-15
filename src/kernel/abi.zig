@@ -64,7 +64,6 @@ pub const AbiContext = struct {
     bundle_list_fn: ?*const fn (prefix: []const u8, out_buf: []u8) usize = null,
     current_actor_fn: ?*const fn () ?*Actor = null,
     net_stack: ?*NetworkStack = null,
-    p2pd: ?*@import("../userland/p2pd/p2p.zig").P2pDaemon = null,
     frame_info_fn: ?*const fn (frame_idx: usize) ?u64 = null,
     irq_ack_fn: ?*const fn (irq: u8) void = null,
     dma_pin_fn: ?*const fn (virt_addr: usize, len_bytes: usize) ?u64 = null,
@@ -102,7 +101,7 @@ pub fn setContext(ctx: *AbiContext) void {
     catalog_abi.setStorageContext(ctx.cas_put_fn, ctx.cas_get_fn, checkCallerAuthority);
     net_abi.setNetworkContext(ctx.net_stack, checkCallerAuthority, getCallerActorId);
     cap_abi.setCapAbiContext(checkCallerAuthority, ctx.frame_info_fn, ctx.irq_ack_fn, ctx.dma_pin_fn);
-    p2p_abi.setP2pContext(ctx.p2pd, checkCallerAuthority);
+    p2p_abi.setP2pContext(checkCallerAuthority);
     pkg_abi.setPkgContext(checkCallerAuthority);
 
     win_ctx = .{
@@ -139,6 +138,7 @@ pub fn clearContext() void {
     active_ctx = null;
     storage_abi.caller_auth_fn = null;
     pkg_abi.clearPkgContext();
+    p2p_abi.clearP2pContext();
     console_abi.setInputRing(null);
     console_abi.setCallerIdFn(null);
     catalog_abi.clearCatalogContext();

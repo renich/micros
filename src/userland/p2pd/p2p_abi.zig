@@ -16,20 +16,46 @@ const Rights = cap_mod.Rights;
 const replication_mod = @import("replication.zig");
 
 pub var global_replication: replication_mod.ReplicationManager = replication_mod.ReplicationManager.init();
+pub var owned_daemon: ?P2pDaemon = null;
 pub var active_p2pd: ?*P2pDaemon = null;
 pub var caller_auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool = null;
 
-pub fn setP2pContext(
-    daemon: ?*P2pDaemon,
-    auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool,
-) void {
-    active_p2pd = daemon;
+pub const BeaconOutcome = enum { ignored, handled, new_peer };
+
+pub fn initDaemon(allocator: std.mem.Allocator, seed: [32]u8, port: u16) !void {
+    owned_daemon = try P2pDaemon.init(allocator, seed, port);
+    active_p2pd = &owned_daemon.?;
+}
+
+pub fn deinitDaemon() void {
+    owned_daemon = null;
+    active_p2pd = null;
+}
+
+pub fn setP2pContext(auth_fn: ?*const fn (cap_type: CapType, rights: u16) bool) void {
     caller_auth_fn = auth_fn;
+    if (owned_daemon) |*daemon| active_p2pd = daemon;
 }
 
 pub fn clearP2pContext() void {
     active_p2pd = null;
     caller_auth_fn = null;
+}
+
+pub fn handleUdpBeacon(src_ip: [4]u8, payload: []const u8, current_ticks: u64) BeaconOutcome {
+    const daemon = active_p2pd orelse return .ignored;
+    if (payload.len < 74) return .ignored;
+    const beacon_slice: *const [74]u8 = payload[0..74];
+    const prev_count = daemon.peerCount();
+    const handled = daemon.handleIncomingBeacon(beacon_slice, src_ip, current_ticks) catch return .ignored;
+    if (!handled) return .ignored;
+    return if (daemon.peerCount() > prev_count) .new_peer else .handled;
+}
+
+pub fn formatOwnBeacon(out_buf: *[74]u8) ?u16 {
+    const daemon = active_p2pd orelse return null;
+    daemon.formatBeacon(out_buf);
+    return daemon.port;
 }
 
 fn checkCallerAuthority(cap_type: CapType, rights: u16) bool {
@@ -229,10 +255,11 @@ test "P2P ABI capability gating and peer table introspection" {
     try registerP2pSyscalls(&vm);
 
     const seed = [_]u8{0x55} ** 32;
-    var daemon = try P2pDaemon.init(std.testing.allocator, seed, 8080);
+    try initDaemon(std.testing.allocator, seed, 8080);
+    defer deinitDaemon();
 
     // Auth denied test
-    setP2pContext(&daemon, mockAuthDeny);
+    setP2pContext(mockAuthDeny);
     const denied_count = try nativeSysPeerCount(&vm, &[_]Value{});
     try std.testing.expectEqual(@as(i64, -1), denied_count.integer);
 
@@ -241,7 +268,7 @@ test "P2P ABI capability gating and peer table introspection" {
     try std.testing.expectEqualStrings("", denied_info.string);
 
     // Auth allowed, empty peers test
-    setP2pContext(&daemon, mockAuthAllow);
+    setP2pContext(mockAuthAllow);
     const count_zero = try nativeSysPeerCount(&vm, &[_]Value{});
     try std.testing.expectEqual(@as(i64, 0), count_zero.integer);
 
@@ -257,7 +284,7 @@ test "P2P ABI capability gating and peer table introspection" {
     var peer_daemon = try P2pDaemon.init(std.testing.allocator, peer_seed, 8080);
     var beacon_buf: [74]u8 = undefined;
     peer_daemon.formatBeacon(&beacon_buf);
-    _ = try daemon.handleIncomingBeacon(&beacon_buf, [_]u8{ 192, 168, 100, 2 }, 100);
+    try std.testing.expectEqual(BeaconOutcome.new_peer, handleUdpBeacon([_]u8{ 192, 168, 100, 2 }, &beacon_buf, 100));
 
     const count_one = try nativeSysPeerCount(&vm, &[_]Value{});
     try std.testing.expectEqual(@as(i64, 1), count_one.integer);
@@ -278,10 +305,11 @@ test "p2p abi denies without auth callback" {
     defer vm.deinit();
 
     const seed = [_]u8{0x55} ** 32;
-    var daemon = try P2pDaemon.init(std.testing.allocator, seed, 8080);
+    try initDaemon(std.testing.allocator, seed, 8080);
+    defer deinitDaemon();
 
     // Context set with null auth callback -> must fail closed (deny)
-    setP2pContext(&daemon, null);
+    setP2pContext(null);
     const count = try nativeSysPeerCount(&vm, &[_]Value{});
     try std.testing.expectEqual(@as(i64, -1), count.integer);
 
@@ -301,8 +329,9 @@ test "P2P ABI mesh publish, pull, and signed unpublish lifecycle" {
     defer vm.deinit();
 
     const seed = [_]u8{0x77} ** 32;
-    var daemon = try P2pDaemon.init(std.testing.allocator, seed, 8080);
-    setP2pContext(&daemon, mockAuthAllow);
+    try initDaemon(std.testing.allocator, seed, 8080);
+    defer deinitDaemon();
+    setP2pContext(mockAuthAllow);
 
     var pub_arg = [_]Value{Value{ .string = "test_mesh_app" }};
     const pub_res = try nativeSysMeshPublish(&vm, &pub_arg);
@@ -320,4 +349,17 @@ test "P2P ABI mesh publish, pull, and signed unpublish lifecycle" {
 
     const pull_tomb_res = try nativeSysMeshPull(&vm, &pull_arg);
     try std.testing.expect(std.mem.indexOf(u8, pull_tomb_res.string, "Rejected: Artifact is tombstoned") != null);
+}
+
+test "p2p abi beacon handling fails closed while offline" {
+    defer clearP2pContext();
+    defer deinitDaemon();
+
+    var buf: [74]u8 = undefined;
+    try std.testing.expectEqual(BeaconOutcome.ignored, handleUdpBeacon([_]u8{ 10, 0, 2, 2 }, &buf, 1));
+    try std.testing.expectEqual(@as(?u16, null), formatOwnBeacon(&buf));
+
+    try initDaemon(std.testing.allocator, [_]u8{0x42} ** 32, 8123);
+    setP2pContext(mockAuthAllow);
+    try std.testing.expectEqual(@as(?u16, 8123), formatOwnBeacon(&buf));
 }

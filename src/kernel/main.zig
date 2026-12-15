@@ -52,7 +52,6 @@ const netd_mod = @import("../userland/netd/netd.zig");
 const aid_mod = @import("../userland/aid/aid.zig");
 const gopd_mod = @import("../userland/gopd/gopd.zig");
 const storaged_mod = @import("../userland/storaged/storaged.zig");
-const p2pd_mod = @import("../userland/p2pd/p2p.zig");
 const compositor_mod = @import("compositor.zig");
 const config = @import("config");
 const EMBEDDED_GENESIS_BUNDLE: []const u8 = @embedFile("genesis.mcb");
@@ -81,7 +80,6 @@ var global_tls_adapter: net_mod.tls_stream.TcpStreamAdapter = undefined;
 var global_aid: ?aid_mod.AiDaemon = null;
 var global_gopd: ?gopd_mod.GopDaemon = null;
 var global_storaged: ?storaged_mod.StorageDaemon = null;
-var global_p2pd: ?p2pd_mod.P2pDaemon = null;
 var global_ai_req_ring = ipc_mod.SpscRingBuffer.init();
 var global_ai_resp_ring = ipc_mod.SpscRingBuffer.init();
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
@@ -306,18 +304,12 @@ fn initAiDaemon(allocator: std.mem.Allocator) void {
 
 fn p2pBeaconBridge(ctx: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void {
     _ = ctx;
-    if (global_p2pd) |*p2pd| {
-        if (payload.len >= 74) {
-            const beacon_slice: *const [74]u8 = payload[0..74];
-            const current_ticks = io.rdtsc() / 2_000_000;
-            const prev_count = p2pd.peerCount();
-            const handled = p2pd.handleIncomingBeacon(beacon_slice, src_ip, current_ticks) catch return;
-            if (handled and p2pd.peerCount() > prev_count) {
-                serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mp2pd\x1b[90m: \x1b[97mPeer node discovered at \x1b[0m");
-                printIpv4(src_ip);
-                serial.writeString("\n");
-            }
-        }
+    const current_ticks = io.rdtsc() / 2_000_000;
+    const outcome = abi_mod.p2p_abi.handleUdpBeacon(src_ip, payload, current_ticks);
+    if (outcome == .new_peer) {
+        serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mp2pd\x1b[90m: \x1b[97mPeer node discovered at \x1b[0m");
+        printIpv4(src_ip);
+        serial.writeString("\n");
     }
 }
 
@@ -331,13 +323,11 @@ fn initP2pDaemon(allocator: std.mem.Allocator) void {
     if (global_virtio_net) |vdev| {
         for (vdev.mac, 0..) |m, i| seed[i] ^= m;
     }
-    global_p2pd = p2pd_mod.P2pDaemon.init(allocator, seed, 8123) catch null;
-    if (global_p2pd != null) {
-        if (global_netd) |*netd| {
-            netd.setUdpBeaconHandler(null, p2pBeaconBridge);
-        }
-        serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Noise/mTLS :8123)");
+    abi_mod.p2p_abi.initDaemon(allocator, seed, 8123) catch return;
+    if (global_netd) |*netd| {
+        netd.setUdpBeaconHandler(null, p2pBeaconBridge);
     }
+    serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Noise/mTLS :8123)");
 }
 
 fn initPackageDaemon() void {
@@ -844,7 +834,6 @@ fn createAbiContext(genesis: *actor_mod.Actor, ipc_ring: *ipc_mod.RingBuffer) ab
         .bundle_list_fn = bundleListBridge,
         .current_actor_fn = getCurrentActorBridge,
         .net_stack = if (global_netd != null) global_netd.?.stack else null,
-        .p2pd = if (global_p2pd != null) &global_p2pd.? else null,
         .frame_info_fn = frameInfoBridge,
         .irq_ack_fn = irqAckBridge,
         .dma_pin_fn = dmaPinBridge,
@@ -955,12 +944,12 @@ pub export fn kmain(boot_info: *const BootInfo) callconv(.c) noreturn {
     haltLoop();
 }
 
-fn broadcastP2pBeacon(p2pd: *p2pd_mod.P2pDaemon) usize {
+fn broadcastP2pBeacon() usize {
     const netd = &(global_netd orelse return 0);
     const st = netd.stack orelse return 0;
     var beacon_buf: [74]u8 = undefined;
-    p2pd.formatBeacon(&beacon_buf);
-    st.sendUdpBroadcast(p2pd.port, p2pd.port, &beacon_buf) catch return 0;
+    const port = abi_mod.p2p_abi.formatOwnBeacon(&beacon_buf) orelse return 0;
+    st.sendUdpBroadcast(port, port, &beacon_buf) catch return 0;
     return 1;
 }
 
@@ -970,12 +959,10 @@ fn serviceWorker(ctx: ?*anyopaque) void {
     while (true) {
         var work: usize = 0;
         if (global_netd) |*netd| work += netd.poll();
-        if (global_p2pd) |*p2pd| {
-            const current_cycles = io.rdtsc();
-            if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {
-                last_beacon_cycles = current_cycles;
-                work += broadcastP2pBeacon(p2pd);
-            }
+        const current_cycles = io.rdtsc();
+        if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {
+            last_beacon_cycles = current_cycles;
+            work += broadcastP2pBeacon();
         }
         if (global_aid) |*aid| work += aid.processClientIpc();
         if (global_storaged) |*strd| work += strd.processClientIpc();
