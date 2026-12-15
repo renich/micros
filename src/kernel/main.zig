@@ -316,7 +316,7 @@ fn onFiberContextSwitch(maybe_fib: ?*fiber_mod.Fiber) void {
     idt.current_actor_id = act_id;
     syscall.setActorId(act_id);
     if (!builtin.is_test) {
-        if (pt_base != 0 and vmm.hhdm_base != 0) {
+        if (pt_base != 0) {
             vmm.switchAddressSpace(pt_base);
         } else if (vmm.kernel_pml4_phys != 0 and vmm.readCr3() != vmm.kernel_pml4_phys) {
             vmm.switchAddressSpace(vmm.kernel_pml4_phys);

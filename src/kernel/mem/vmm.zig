@@ -46,10 +46,54 @@ fn getOrCreateSubtable(parent: *PageTable, idx: u64, flags: u64) ?*PageTable {
         parent.entries[idx] = new_table | PAGE_PRESENT | PAGE_WRITABLE | (flags & PAGE_USER);
         return subtable;
     }
+    if ((parent.entries[idx] & PAGE_HUGE) != 0) return null;
     return @ptrFromInt((parent.entries[idx] & 0x000F_FFFF_FFFF_F000) + hhdm_base);
 }
 
+fn splitHugePdptEntry(pml4_phys: u64, virt: u64) bool {
+    const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
+    const pml4e = pml4.entries[(virt >> 39) & 0x1FF];
+    if ((pml4e & PAGE_PRESENT) == 0 or (pml4e & PAGE_HUGE) != 0) return true;
+    const pdpt: *PageTable = @ptrFromInt((pml4e & PHYS_MASK) + hhdm_base);
+    const pdpte = &pdpt.entries[(virt >> 30) & 0x1FF];
+    if ((pdpte.* & PAGE_PRESENT) == 0 or (pdpte.* & PAGE_HUGE) == 0) return true;
+    const base = pdpte.* & PHYS_MASK;
+    const pd_phys = pmm.allocPage() orelse return false;
+    const pd: *PageTable = @ptrFromInt(pd_phys + hhdm_base);
+    const keep = pdpte.* & ~PHYS_MASK & ~PAGE_HUGE & ~PAGE_ANON;
+    for (0..512) |i| pd.entries[i] = (base + i * 0x4000_0000) | keep;
+    pdpte.* = pd_phys | keep;
+    invalidateTlb(virt);
+    return true;
+}
+
+fn splitHugePdEntry(pml4_phys: u64, virt: u64) bool {
+    const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
+    const pml4e = pml4.entries[(virt >> 39) & 0x1FF];
+    if ((pml4e & PAGE_PRESENT) == 0 or (pml4e & PAGE_HUGE) != 0) return true;
+    const pdpt: *PageTable = @ptrFromInt((pml4e & PHYS_MASK) + hhdm_base);
+    const pdpte = pdpt.entries[(virt >> 30) & 0x1FF];
+    if ((pdpte & PAGE_PRESENT) == 0) return true;
+    if ((pdpte & PAGE_HUGE) != 0) {
+        if (!splitHugePdptEntry(pml4_phys, virt)) return false;
+    }
+    const pdpte2 = pdpt.entries[(virt >> 30) & 0x1FF];
+    const pd: *PageTable = @ptrFromInt((pdpte2 & PHYS_MASK) + hhdm_base);
+    const pde = &pd.entries[(virt >> 21) & 0x1FF];
+    if ((pde.* & PAGE_PRESENT) == 0 or (pde.* & PAGE_HUGE) == 0) return true;
+    const base = pde.* & PHYS_MASK;
+    const pt_phys = pmm.allocPage() orelse return false;
+    const pt: *PageTable = @ptrFromInt(pt_phys + hhdm_base);
+    const keep = pde.* & ~PHYS_MASK & ~PAGE_HUGE & ~PAGE_ANON;
+    for (0..512) |i| pt.entries[i] = (base + i * 0x20_0000) | keep;
+    pde.* = pt_phys | keep;
+    invalidateTlb(virt);
+    return true;
+}
+
 pub fn mapPage(pml4_phys: u64, virt: u64, phys: u64, flags: u64) bool {
+    if (!splitHugePdptEntry(pml4_phys, virt)) return false;
+    if (!splitHugePdEntry(pml4_phys, virt)) return false;
     const eff_flags = if ((flags & PAGE_MMIO) != 0) (flags & ~PAGE_ANON) else flags;
     const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
 
@@ -133,9 +177,11 @@ pub fn pageTableEntry(pml4_phys: u64, virt: u64) u64 {
     const pdpt: *PageTable = @ptrFromInt((pml4e & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     const pdpte = pdpt.entries[(virt >> 30) & 0x1FF];
     if ((pdpte & PAGE_PRESENT) == 0) return 0;
+    if ((pdpte & PAGE_HUGE) != 0) return pdpte | (virt & 0x3FFF_FFFF);
     const pd: *PageTable = @ptrFromInt((pdpte & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     const pde = pd.entries[(virt >> 21) & 0x1FF];
     if ((pde & PAGE_PRESENT) == 0) return 0;
+    if ((pde & PAGE_HUGE) != 0) return pde;
     const pt: *PageTable = @ptrFromInt((pde & 0x000F_FFFF_FFFF_F000) + hhdm_base);
     return pt.entries[(virt >> 12) & 0x1FF];
 }
@@ -316,24 +362,60 @@ pub fn switchAddressSpace(pml4_phys: u64) void {
     loadPageTable(pml4_phys);
 }
 
+const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+fn cloneTable(src_phys: u64, level: u8) ?u64 {
+    const dst_phys = pmm.allocPage() orelse return null;
+    const src: *const PageTable = @ptrFromInt(src_phys + hhdm_base);
+    const dst: *PageTable = @ptrFromInt(dst_phys + hhdm_base);
+    for (0..512) |i| {
+        const entry = src.entries[i];
+        if ((entry & PAGE_PRESENT) == 0) {
+            dst.entries[i] = 0;
+            continue;
+        }
+        if (level <= 1 or (entry & PAGE_HUGE) != 0) {
+            dst.entries[i] = entry & ~PAGE_ANON;
+            continue;
+        }
+        const child = cloneTable(entry & PHYS_MASK, level - 1) orelse return null;
+        dst.entries[i] = child | (entry & ~PHYS_MASK & ~PAGE_ANON);
+    }
+    return dst_phys;
+}
+
+fn cloneLowerKernelMappings(kernel_pml4: *const PageTable, actor_pml4: *PageTable) bool {
+    for (0..256) |i| {
+        const entry = kernel_pml4.entries[i];
+        if ((entry & PAGE_PRESENT) == 0) continue;
+        if ((entry & PAGE_HUGE) != 0) {
+            actor_pml4.entries[i] = entry & ~PAGE_ANON;
+            continue;
+        }
+        const child = cloneTable(entry & PHYS_MASK, 3) orelse return false;
+        actor_pml4.entries[i] = child | (entry & ~PHYS_MASK & ~PAGE_ANON);
+    }
+    return true;
+}
+
 pub fn createActorAddressSpace() ?u64 {
     const actor_pml4_phys = pmm.allocPage() orelse return null;
     const actor_pml4: *PageTable = @ptrFromInt(actor_pml4_phys + hhdm_base);
+    for (0..512) |i| actor_pml4.entries[i] = 0;
 
-    // 1. Lower Half (0..255): Zero out userland range (0x0000_0000_0000_0000..0x0000_7FFF_FFFF_FFFF)
-    for (actor_pml4.entries[0..256]) |*e| {
-        e.* = 0;
-    }
-
-    // 2. Upper Half (256..511): Clone higher-half kernel mappings (Supervisor mode, U/S = 0)
     if (kernel_pml4_phys != 0) {
         const kernel_pml4: *const PageTable = @ptrFromInt(kernel_pml4_phys + hhdm_base);
+        // Upper half: clone higher-half kernel mappings (Supervisor mode, U/S = 0).
         for (256..512) |i| {
-            actor_pml4.entries[i] = kernel_pml4.entries[i];
+            actor_pml4.entries[i] = kernel_pml4.entries[i] & ~PAGE_ANON;
         }
-    } else {
-        for (actor_pml4.entries[256..512]) |*e| {
-            e.* = 0;
+        // Lower half: the kernel itself runs identity-mapped in the UEFI
+        // tables, so deep-copy those subtables (private copies, leaves keep
+        // supervisor flags with ANON cleared so teardown never frees kernel
+        // pages). Without this, fetching kernel text under an actor CR3 faults.
+        if (!cloneLowerKernelMappings(kernel_pml4, actor_pml4)) {
+            destroyActorAddressSpace(actor_pml4_phys);
+            return null;
         }
     }
 

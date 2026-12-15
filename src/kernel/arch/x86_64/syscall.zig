@@ -101,11 +101,12 @@ pub fn initCore(core_id: u32) void {
     // 2. Configure IA32_STAR
     // Bits 48..63: User CS/SS base selector (0x0018 -> User SS 0x20, User CS 0x28)
     // Bits 32..47: Kernel CS/SS base selector (0x0008 -> Kernel CS 0x08, Kernel SS 0x10)
-    const star_val: u64 = (@as(u64, 0x0018) << 48) | (@as(u64, 0x0008) << 32);
+    const star_val: u64 = (@as(u64, 0x001B) << 48) | (@as(u64, 0x0008) << 32);
     io.wrmsr(io.MSR_STAR, star_val);
 
     // 3. Configure IA32_LSTAR with assembly entry point address
-    io.wrmsr(io.MSR_LSTAR, @intFromPtr(&asmSyscallEntry));
+    micros_syscall_dispatch_slot = &kernelSyscallDispatch;
+    io.wrmsr(io.MSR_LSTAR, @intFromPtr(&micros_syscall_entry));
 
     // 4. Configure IA32_SFMASK to mask IF (0x200), TF (0x100), DF (0x400)
     io.wrmsr(io.MSR_SFMASK, 0x00000700);
@@ -118,46 +119,11 @@ pub fn init() void {
     initCore(smp.global_topology.getCurrentCore().core_id);
 }
 
-pub export fn asmSyscallEntry() callconv(.naked) void {
-    asm volatile (
-        \\swapgs
-        \\movq %%rsp, %%gs:0
-        \\movq %%gs:8, %%rsp
-        \\pushq %%rcx
-        \\pushq %%r11
-        \\pushq %%rbp
-        \\pushq %%rbx
-        \\pushq %%r12
-        \\pushq %%r13
-        \\pushq %%r14
-        \\pushq %%r15
-        \\movq %%r8, %%r9
-        \\movq %%r10, %%r8
-        \\movq %%rdx, %%rcx
-        \\movq %%rsi, %%rdx
-        \\movq %%rdi, %%rsi
-        \\movq %%rax, %%rdi
-        \\call *%[dispatch]
-        \\popq %%r15
-        \\popq %%r14
-        \\popq %%r13
-        \\popq %%r12
-        \\popq %%rbx
-        \\popq %%rbp
-        \\orq $0x200, (%%rsp)
-        \\popq %%r11
-        \\popq %%rcx
-        \\btq $47, %%rcx
-        \\jnc 1f
-        \\xorq %%rcx, %%rcx
-        \\1:
-        \\movq %%gs:0, %%rsp
-        \\swapgs
-        \\sysretq
-        :
-        : [dispatch] "r" (&kernelSyscallDispatch),
-    );
-}
+// Entry stub lives in syscall_entry.s: a naked Zig asm block cannot keep
+// its operand loads from clobbering the syscall number register before the
+// template runs. The stub calls through micros_syscall_dispatch_slot.
+extern fn micros_syscall_entry() void;
+extern var micros_syscall_dispatch_slot: ?*const fn (u64, u64, u64, u64, u64, u64) callconv(.{ .x86_64_sysv = .{} }) i64;
 
 fn handleActorSpawn(name_ptr: u64, name_len: u64) i64 {
     if (!checkCallerAuthority(.actor_control, Rights.WRITE)) return -1;
@@ -306,10 +272,9 @@ pub export fn kernelSyscallDispatch(
     a3: u64,
     a4: u64,
     a5: u64,
-) callconv(.c) i64 {
+) callconv(.{ .x86_64_sysv = .{} }) i64 {
     _ = a4;
     _ = a5;
-
     const sys_enum: SyscallNumber = @enumFromInt(num);
     return switch (sys_enum) {
         .yield_cpu => blk: {

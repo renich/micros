@@ -314,22 +314,20 @@ pub fn ring3Thread(ctx: ?*anyopaque) void {
     if (actor.state == .terminated or actor.state == .faulted) return;
     actor.transitionTo(.running) catch return;
     syscall_mod.setActorId(actor.id);
-    // The context-switch hook loads this actor's PML4 at dispatch. Entry
-    // fetch under that CR3 currently faults and is contained by the
-    // supervisor trap; see the journal record for this strike.
-    asm volatile (
-        \\pushq %[ss]
-        \\pushq %[rsp]
-        \\pushq %[flags]
-        \\pushq %[cs]
-        \\pushq %[rip]
-        \\iretq
+    // Enter Ring 3 via SYSRET: RCX = entry RIP, R11 = RFLAGS, RSP = user
+    // stack. STAR supplies the user CS/SS selectors (0x2B/0x23). The
+    // context-switch hook has already loaded this actor's PML4 into CR3.
+    // One pointer operand copied to RBX first: separate register operands
+    // can be allocated to RCX/R11 and clobber each other mid-template.
+    const transition =
+        "movq %[ctx], %%rbx\n" ++
+        std.fmt.comptimePrint("movq {d}(%%rbx), %%rcx\n", .{@offsetOf(Ring3ThreadContext, "entry")}) ++
+        std.fmt.comptimePrint("movq {d}(%%rbx), %%rsp\n", .{@offsetOf(Ring3ThreadContext, "user_rsp")}) ++
+        "movq $0x202, %%r11\n" ++
+        "sysretq";
+    asm volatile (transition
         :
-        : [ss] "r" (@as(u64, 0x23)),
-          [rsp] "r" (act_ctx.user_rsp),
-          [flags] "r" (@as(u64, 0x202)),
-          [cs] "r" (@as(u64, 0x2B)),
-          [rip] "r" (act_ctx.entry),
+        : [ctx] "r" (act_ctx),
     );
     while (true) asm volatile ("hlt");
 }

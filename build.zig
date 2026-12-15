@@ -92,6 +92,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     boot_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    boot_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     boot_mod.addOptions("config", kernel_options);
     const boot_exe = b.addExecutable(.{
         .name = "boot",
@@ -111,6 +112,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     kernel_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    kernel_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     kernel_mod.addOptions("config", kernel_options);
     const kernel_exe = b.addExecutable(.{
         .name = "kernel",
@@ -192,6 +194,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     kernel_test_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    kernel_test_mod.addAssemblyFile(b.path("src/kernel/arch/x86_64/syscall_entry.s"));
     kernel_test_mod.addOptions("config", kernel_options);
     const kernel_test = b.addTest(.{
         .root_module = kernel_test_mod,

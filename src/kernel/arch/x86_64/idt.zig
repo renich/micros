@@ -137,6 +137,8 @@ fn logSupervisorTrap(actor_id: u32, rip: u64, cr2: u64, frame: *const ExceptionS
     serial.writeHex(cr2);
     serial.writeString(" err: 0x");
     serial.writeHex(frame.error_code);
+    serial.writeString(" cs: 0x");
+    serial.writeHex(frame.cs);
     serial.writeString(" rsp: 0x");
     serial.writeHex(frame.rsp);
     serial.writeString(")\n");
