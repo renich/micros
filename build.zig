@@ -200,6 +200,38 @@ pub fn build(b: *std.Build) void {
     netd_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(netd_ring3_exe);
 
+    // Ring-3 aid pilot (same link discipline; pure provider/tools/mock).
+    const aid_ring3_mod = b.createModule(.{
+        .root_source_file = b.path("src/userland/aid/ring3_main.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    const libmicros_mod_aid = b.createModule(.{
+        .root_source_file = b.path("src/libmicros/libmicros.zig"),
+        .target = ring3_target,
+        .optimize = optimize,
+        .pic = true,
+    });
+    aid_ring3_mod.addImport("libmicros", libmicros_mod_aid);
+    inline for ([_][]const u8{ "provider", "tools", "mock" }) |name| {
+        const ai_mod = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/kernel/ai/{s}.zig", .{name})),
+            .target = ring3_target,
+            .optimize = optimize,
+            .pic = true,
+        });
+        aid_ring3_mod.addImport(name, ai_mod);
+    }
+    aid_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
+    aid_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
+    const aid_ring3_exe = b.addExecutable(.{
+        .name = "aid-ring3",
+        .root_module = aid_ring3_mod,
+    });
+    aid_ring3_exe.image_base = 0x600000000000;
+    b.installArtifact(aid_ring3_exe);
+
     // Stage 1 UEFI Bootloader (boot.efi)
     const uefi_target = b.resolveTargetQuery(.{
         .cpu_arch = .x86_64,
@@ -224,6 +256,9 @@ pub fn build(b: *std.Build) void {
     });
     boot_mod.addAnonymousImport("netd_ring3_elf", .{
         .root_source_file = netd_ring3_exe.getEmittedBin(),
+    });
+    boot_mod.addAnonymousImport("aid_ring3_elf", .{
+        .root_source_file = aid_ring3_exe.getEmittedBin(),
     });
     const boot_exe = b.addExecutable(.{
         .name = "boot",
@@ -256,6 +291,9 @@ pub fn build(b: *std.Build) void {
     });
     kernel_mod.addAnonymousImport("netd_ring3_elf", .{
         .root_source_file = netd_ring3_exe.getEmittedBin(),
+    });
+    kernel_mod.addAnonymousImport("aid_ring3_elf", .{
+        .root_source_file = aid_ring3_exe.getEmittedBin(),
     });
     const kernel_exe = b.addExecutable(.{
         .name = "kernel",
@@ -350,6 +388,9 @@ pub fn build(b: *std.Build) void {
     });
     kernel_test_mod.addAnonymousImport("netd_ring3_elf", .{
         .root_source_file = netd_ring3_exe.getEmittedBin(),
+    });
+    kernel_test_mod.addAnonymousImport("aid_ring3_elf", .{
+        .root_source_file = aid_ring3_exe.getEmittedBin(),
     });
     const kernel_test = b.addTest(.{
         .root_module = kernel_test_mod,
