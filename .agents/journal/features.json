@@ -1,5 +1,12 @@
 {
   "features": {
+    "SPEC-TECH-AGENT-001": {
+      "last_checked": "2026-12-15T17:46:51.383Z",
+      "name": "Agent-Built Minimal OS: Mechanism-Only Ring 0 and Macros Capability Surface",
+      "passes": false,
+      "spec_ref": "docs/technical/specs/agent-minimal-os.rst",
+      "verification_cmd": "make check"
+    },
     "SPEC-TECH-AI-002": {
       "last_checked": "2026-09-18T05:41:33.906Z",
       "name": "Resident AI Autonomous Tool & Script Synthesis",

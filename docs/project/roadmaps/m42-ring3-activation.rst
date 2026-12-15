@@ -3,7 +3,7 @@ Milestone 42: Ring-3 Privilege Activation & Microkernel Excision
 
 :Objective: Transition userland daemons from Ring-0 kernel-resident fibers into isolated Ring-3 hardware address spaces, enforce CR3 page table segregation, wire LSTAR syscall dispatch, and reduce the Ring-0 substrate to a minimal capability microkernel.
 :Status: Planned (Successor to Sovereign OS Stage 4 / Milestone 41)
-:Specification: SPEC-TECH-CAP-002, SPEC-TECH-MEM-001, SPEC-TECH-CORE-001
+:Specification: SPEC-TECH-CAP-002, SPEC-TECH-MEM-001, SPEC-TECH-CORE-001, SPEC-TECH-AGENT-001
 :Traced Stories: [US-REN-001], [US-REN-004], [US-GEM-001]
 
 Ground-Truth Architectural Reality (Stage 4 Baseline)

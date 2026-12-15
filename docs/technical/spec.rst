@@ -43,6 +43,7 @@ Technical Sub-Specifications
    specs/pure-microkernel-compositor
    specs/pure-microkernel-storage
    specs/microkernel-minimality-audit
+   specs/agent-minimal-os
 
 Engineering & Coding Guides
 ===========================

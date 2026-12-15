@@ -46,6 +46,7 @@ Welcome to the sovereign documentation repository for MicrOS (µOS) and the Macr
    project/roadmaps/milestone-24-compositor-input-decoupling
    project/roadmaps/milestone-25-storage-decoupling
    project/roadmaps/milestone-26-microkernel-minimality-audit
+   project/roadmaps/m42-ring3-activation
    project/audits/2026-09-17-full-documentation-audit
 
 Support & Donations

@@ -91,3 +91,7 @@ The current operational frontier focuses on hardening, full userland service han
    - Audit IPC ring bounds, wire decoders, and capability checks against malformed packet streams.
    - Verify supervisory self-healing in ``init.mx`` with automatic recovery upon actor fault.
    - Polish interactive UX, conversational prompt ergonomics, and terminal ANSI rendering in ``harness.mx``.
+6. **Milestone 42: Ring-3 Activation & Agent-Built Minimal OS** [PLANNED, SPEC-TECH-AGENT-001]:
+   - Excise ``p2pd``, ``storaged``, ``netd``, ``aid``, and ``gopd`` from Ring 0 into capability-gated Ring-3 daemons (``pkgd`` pilot complete in Stage 4).
+   - Ratchet retained Ring 0 from 8,828 LOC to the 4,665 LOC mechanism-only target while keeping ``make check`` green at each step.
+   - Fix the agent build surface as Macros capability RPC only: no ambient authority, kernel rebuild only through the pristine rebuild actor.
