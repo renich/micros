@@ -51,7 +51,6 @@ const ai_mod = @import("ai.zig");
 const netd_mod = @import("../userland/netd/netd.zig");
 const aid_mod = @import("../userland/aid/aid.zig");
 const gopd_mod = @import("../userland/gopd/gopd.zig");
-const storaged_mod = @import("../userland/storaged/storaged.zig");
 const compositor_mod = @import("compositor.zig");
 const config = @import("config");
 const EMBEDDED_GENESIS_BUNDLE: []const u8 = @embedFile("genesis.mcb");
@@ -79,7 +78,6 @@ var global_netd: ?netd_mod.NetDaemon = null;
 var global_tls_adapter: net_mod.tls_stream.TcpStreamAdapter = undefined;
 var global_aid: ?aid_mod.AiDaemon = null;
 var global_gopd: ?gopd_mod.GopDaemon = null;
-var global_storaged: ?storaged_mod.StorageDaemon = null;
 var global_ai_req_ring = ipc_mod.SpscRingBuffer.init();
 var global_ai_resp_ring = ipc_mod.SpscRingBuffer.init();
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
@@ -483,29 +481,6 @@ fn initBlkDevice(blk_pci: pci_mod.PciDevice, boot_info: *const BootInfo) bool {
     return true;
 }
 
-fn initStorageDaemon(allocator: std.mem.Allocator, dev: ?*block_mod.BlockDevice) ?storaged_mod.StorageDaemon {
-    const storage_cap = cap_mod.Capability{
-        .cap_type = .storage_device,
-        .rights = cap_mod.Rights.READ | cap_mod.Rights.WRITE,
-        .object_id = CAP_OBJ_STORAGE,
-        .data_addr = if (dev != null) @intFromPtr(dev.?) else 0,
-        .data_size = if (dev != null) @sizeOf(block_mod.BlockDevice) else 0,
-    };
-    const irq_cap = cap_mod.Capability{
-        .cap_type = .irq_endpoint,
-        .rights = cap_mod.Rights.WRITE,
-        .object_id = 14,
-        .data_addr = 0,
-        .data_size = 0,
-    };
-    return storaged_mod.StorageDaemon.init(allocator, dev, storage_cap, irq_cap) catch |err| {
-        serial.writeString("[kernel] StorageDaemon init failed: ");
-        serial.writeString(@errorName(err));
-        serial.writeString("\n");
-        return null;
-    };
-}
-
 fn initFallbackCas(allocator: std.mem.Allocator, dev: ?*block_mod.BlockDevice) void {
     const cache_ptr = allocator.create(block_cache_mod.BlockCache) catch return;
     cache_ptr.* = block_cache_mod.BlockCache.init(allocator) catch return;
@@ -532,18 +507,18 @@ fn initStorageEngines(allocator: std.mem.Allocator) void {
         return;
     }
 
-    global_storaged = initStorageDaemon(allocator, dev);
-    const strd = if (global_storaged) |*s| s else {
+    const cas = abi_mod.storage_abi.initDaemon(allocator, dev) catch |err| {
+        serial.writeString("[kernel] StorageDaemon init failed: ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        initFallbackCas(allocator, dev);
+        return;
+    } orelse {
         initFallbackCas(allocator, dev);
         return;
     };
 
-    const cas = strd.cas_engine orelse {
-        initFallbackCas(allocator, dev);
-        return;
-    };
-
-    global_block_cache = strd.block_cache;
+    global_block_cache = abi_mod.storage_abi.getOwnedBlockCache();
     global_cas = cas;
     global_rebuild = rebuild_mod.RebuildEngine.init(cas, null, null);
     abi_mod.setRebuildEngine(&global_rebuild.?);
@@ -965,7 +940,7 @@ fn serviceWorker(ctx: ?*anyopaque) void {
             work += broadcastP2pBeacon();
         }
         if (global_aid) |*aid| work += aid.processClientIpc();
-        if (global_storaged) |*strd| work += strd.processClientIpc();
+        work += abi_mod.storage_abi.processClientIpc();
         if (global_gopd) |*gopd| {
             if (!gopd.canvas.damage.isEmpty()) {
                 gopd.poll();

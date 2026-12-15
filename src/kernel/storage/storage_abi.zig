@@ -20,6 +20,48 @@ const io = @import("../arch/x86_64/io.zig");
 const cap_mod = @import("../cap/capability.zig");
 const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
+const storaged_mod = @import("../../userland/storaged/storaged.zig");
+const block_cache_mod = @import("block_cache.zig");
+
+/// Genesis CSpace object id for the storage device (assigned in kernel main).
+pub const STORAGE_OBJECT_ID: u32 = 5;
+pub const STORAGE_IRQ_OBJECT_ID: u32 = 14;
+
+var owned_daemon: ?storaged_mod.StorageDaemon = null;
+
+pub fn initDaemon(allocator: std.mem.Allocator, dev: ?*block.BlockDevice) !?*cas_mod.CasEngine {
+    const storage_cap = cap_mod.Capability{
+        .cap_type = .storage_device,
+        .rights = Rights.READ | Rights.WRITE,
+        .object_id = STORAGE_OBJECT_ID,
+        .data_addr = if (dev != null) @intFromPtr(dev.?) else 0,
+        .data_size = if (dev != null) @sizeOf(block.BlockDevice) else 0,
+    };
+    const irq_cap = cap_mod.Capability{
+        .cap_type = .irq_endpoint,
+        .rights = Rights.WRITE,
+        .object_id = STORAGE_IRQ_OBJECT_ID,
+        .data_addr = 0,
+        .data_size = 0,
+    };
+    owned_daemon = try storaged_mod.StorageDaemon.init(allocator, dev, storage_cap, irq_cap);
+    return owned_daemon.?.cas_engine;
+}
+
+pub fn deinitDaemon() void {
+    if (owned_daemon) |*daemon| daemon.deinit();
+    owned_daemon = null;
+}
+
+pub fn getOwnedBlockCache() ?*block_cache_mod.BlockCache {
+    const daemon = owned_daemon orelse return null;
+    return daemon.block_cache;
+}
+
+pub fn processClientIpc() usize {
+    if (owned_daemon) |*daemon| return daemon.processClientIpc();
+    return 0;
+}
 
 pub const MAX_BLOCK_DEVICES: usize = 8;
 var registered_devices: [MAX_BLOCK_DEVICES]?*block.BlockDevice = [_]?*block.BlockDevice{null} ** MAX_BLOCK_DEVICES;
@@ -404,4 +446,16 @@ test "storage abi sys_kernel_synthesize denies callers without rebuild_control" 
     try std.testing.expectError(error.PermissionDenied, nativeSysKernelSynthesize(&dummy, &synth_args));
     var stage_args = [_]Value{ Value{ .string = "k" }, Value{ .string = "b" } };
     try std.testing.expectError(error.PermissionDenied, nativeSysKernelStageUpdate(&dummy, &stage_args));
+}
+
+test "storage abi daemon ownership fails closed offline" {
+    defer deinitDaemon();
+
+    try std.testing.expectEqual(@as(usize, 0), processClientIpc());
+    try std.testing.expectEqual(@as(?*block_cache_mod.BlockCache, null), getOwnedBlockCache());
+
+    const cas = try initDaemon(std.testing.allocator, null);
+    try std.testing.expectEqual(@as(?*cas_mod.CasEngine, null), cas);
+    try std.testing.expectEqual(@as(?*block_cache_mod.BlockCache, null), getOwnedBlockCache());
+    try std.testing.expectEqual(@as(usize, 0), processClientIpc());
 }
