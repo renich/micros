@@ -98,6 +98,28 @@ The sovereign design mandate requires a minimal Ring-0 substrate. The table belo
 Note on Size Target:
 The original theoretical target of <2,000 LOC for the entire kernel is structurally infeasible. Measured current Ring-0 residence is 8,691 LOC; the honest minimal boundary after excising all six subsystems is 4,665 LOC. The largest retained blocks are CSpace capability mathematics (920 LOC target), x86_64 bring-up (850 LOC), the LSTAR dispatch surface (220 LOC), and boot/init (333 LOC). The design adheres strictly to the law: the mandate bends to arithmetic, never the reverse.
 
+Execution status (2026-12-15)
+==============================
+The six ABI decouplings are complete: ``pkgd`` (Stage 4 pilot) plus
+``p2pd``, ``storaged``, ``netd``, ``aid``, and ``gopd`` behind their
+``*_abi`` modules. Kernel main imports no concrete daemon implementation.
+The arch gate records 95 edges with 21 grandfathered, and every main
+exemption clause is pruned with teeth tests.
+
+Step 1 (per-actor CR3 tables) pre-existed via
+``vmm.createActorAddressSpace`` and the context-switch hook. An ELF64
+loader (``src/kernel/elf_loader.zig``) now parses and maps ``PT_LOAD``
+segments with W^X policy into an actor PML4, and ``spawnRing3Actor``
+enters Ring 3 via ``iretq`` from a boot proof actor.
+
+Open blocker: the first instruction fetch under the actor CR3 faults
+(present user page, protection error) and is contained by the supervisor
+trap. Evidence shows the hook's CR3 load does not persist into the
+thread body (``readCr3`` reads the kernel PML4 there), and a thread-local
+reload does not survive either. Syscall execution from Ring 3 is proven
+as soon as CR3 persistence is fixed. ``libmicros`` runtime support also
+remains future work; daemons still execute as cooperative fibers.
+
 Measurement Appendix (Checker-Verified 2026-09-29)
 ---------------------------------------------------
 Method: ``wc -l`` over ``*.zig`` per directory/file on the uncommitted Stage-4 tree. Kernel total 25,280 LOC partitions exactly: retained 8,691 + excised kernel-parts 16,589 = 25,280. Userland total 5,299 LOC.

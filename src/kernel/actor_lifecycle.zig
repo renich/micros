@@ -15,6 +15,9 @@ const vmm = @import("mem/vmm.zig");
 const serial = @import("serial.zig");
 const fb_mod = @import("fb.zig");
 const abi_mod = @import("abi.zig");
+const elf_loader = @import("elf_loader.zig");
+const pmm = @import("mem/pmm.zig");
+const syscall_mod = @import("arch/x86_64/syscall.zig");
 
 pub const ActorThreadContext = struct {
     allocator: std.mem.Allocator,
@@ -294,6 +297,85 @@ pub fn spawnActorFromCode(allocator: std.mem.Allocator, name: []const u8, source
     try delegateInitialCaps(child, name, persistent_source);
     try attachActorVm(allocator, child, chunk);
 
+    logActorSpawn(child.id, name);
+    return child.id;
+}
+
+pub const Ring3ThreadContext = struct {
+    allocator: std.mem.Allocator,
+    actor: *actor_mod.Actor,
+    entry: u64,
+    user_rsp: u64,
+};
+
+pub fn ring3Thread(ctx: ?*anyopaque) void {
+    const act_ctx = @as(*Ring3ThreadContext, @ptrCast(@alignCast(ctx.?)));
+    const actor = act_ctx.actor;
+    if (actor.state == .terminated or actor.state == .faulted) return;
+    actor.transitionTo(.running) catch return;
+    syscall_mod.setActorId(actor.id);
+    // The context-switch hook loads this actor's PML4 at dispatch. Entry
+    // fetch under that CR3 currently faults and is contained by the
+    // supervisor trap; see the journal record for this strike.
+    asm volatile (
+        \\pushq %[ss]
+        \\pushq %[rsp]
+        \\pushq %[flags]
+        \\pushq %[cs]
+        \\pushq %[rip]
+        \\iretq
+        :
+        : [ss] "r" (@as(u64, 0x23)),
+          [rsp] "r" (act_ctx.user_rsp),
+          [flags] "r" (@as(u64, 0x202)),
+          [cs] "r" (@as(u64, 0x2B)),
+          [rip] "r" (act_ctx.entry),
+    );
+    while (true) asm volatile ("hlt");
+}
+
+const RING3_STACK_BASE: u64 = 0x0000_7FFF_F000_0000;
+const RING3_STACK_PAGES: u64 = 16;
+
+fn mapRing3Stack(pml4_phys: u64) !u64 {
+    const flags = vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_ANON | vmm.PAGE_WRITABLE | vmm.PAGE_NO_EXECUTE;
+    for (0..RING3_STACK_PAGES) |i| {
+        const phys = pmm.allocPage() orelse return error.OutOfMemory;
+        const virt = RING3_STACK_BASE + i * 4096;
+        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) return error.MapFailed;
+        if (!vmm.allowUserAccess(pml4_phys, virt)) return error.MapFailed;
+        const page: *[4096]u8 = @ptrFromInt(phys + vmm.hhdm_base);
+        @memset(page, 0);
+    }
+    return (RING3_STACK_BASE + RING3_STACK_PAGES * 4096 - 16) & ~@as(u64, 0xF);
+}
+
+pub fn spawnRing3Actor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
+    const reg = global_registry orelse return error.NoRegistry;
+    const sched = global_sched orelse return error.SchedulerNotReady;
+    const image = try elf_loader.parseElf(elf_bytes);
+    const pml4_phys = vmm.createActorAddressSpace() orelse return error.OutOfMemory;
+    var owned = false;
+    errdefer if (!owned) vmm.destroyActorAddressSpace(pml4_phys);
+    try elf_loader.mapElf(pml4_phys, elf_bytes, image);
+    const user_rsp = try mapRing3Stack(pml4_phys);
+    const child = try reg.spawn(allocator, actor_mod.GENESIS_ACTOR_ID, name, 16, pml4_phys);
+    owned = true;
+    errdefer reg.terminate(allocator, child.id) catch {};
+    _ = try child.insertCap(.{
+        .cap_type = .actor_control,
+        .rights = cap_mod.Rights.READ | cap_mod.Rights.WRITE,
+        .object_id = 0,
+        .data_addr = 0,
+        .data_size = 0,
+    });
+    const act_ctx = try allocator.create(Ring3ThreadContext);
+    errdefer allocator.destroy(act_ctx);
+    act_ctx.* = .{ .allocator = allocator, .actor = child, .entry = image.entry, .user_rsp = user_rsp };
+    _ = child.ref_count.fetchAdd(1, .acquire);
+    errdefer _ = child.ref_count.fetchSub(1, .release);
+    const fib = try sched.spawn(ring3Thread, act_ctx);
+    child.fiber_ctx = @ptrCast(fib);
     logActorSpawn(child.id, name);
     return child.id;
 }

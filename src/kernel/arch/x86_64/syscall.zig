@@ -43,6 +43,7 @@ pub const CpuControlBlock = extern struct {
 pub var cpu_control_blocks: [smp.MAX_CORES]CpuControlBlock = [_]CpuControlBlock{.{}} ** smp.MAX_CORES;
 var syscall_stacks: [smp.MAX_CORES][16384]u8 align(4096) = undefined;
 pub var kernel_allocator: ?std.mem.Allocator = null;
+pub var ring3_yield_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 pub var frame_info_fn: ?*const fn (usize) ?u64 = null;
 pub var irq_ack_fn: ?*const fn (u8) void = null;
 
@@ -92,9 +93,10 @@ pub fn initCore(core_id: u32) void {
     const ccb = &cpu_control_blocks[core_id];
     ccb.kernel_rsp = @intFromPtr(&syscall_stacks[core_id]) + syscall_stacks[core_id].len;
 
-    // 1. Enable SCE (System Call Enable) in IA32_EFER
+    // 1. Enable SCE (System Call Enable) and NXE (No-Execute Enable) in IA32_EFER.
+    // NXE makes the per-page XD bit authoritative for W^X enforcement.
     const efer = io.rdmsr(io.MSR_EFER);
-    io.wrmsr(io.MSR_EFER, efer | 1);
+    io.wrmsr(io.MSR_EFER, efer | 1 | (@as(u64, 1) << 11));
 
     // 2. Configure IA32_STAR
     // Bits 48..63: User CS/SS base selector (0x0018 -> User SS 0x20, User CS 0x28)
@@ -310,7 +312,10 @@ pub export fn kernelSyscallDispatch(
 
     const sys_enum: SyscallNumber = @enumFromInt(num);
     return switch (sys_enum) {
-        .yield_cpu => 0,
+        .yield_cpu => blk: {
+            _ = ring3_yield_total.fetchAdd(1, .monotonic);
+            break :blk @as(i64, 0);
+        },
         .actor_count => blk: {
             if (actor_mod.active_registry) |reg| {
                 break :blk @as(i64, @intCast(reg.active_count));

@@ -126,6 +126,39 @@ pub fn unmapExtent(virt: u64, size: usize) bool {
     return all_unmapped;
 }
 
+pub fn pageTableEntry(pml4_phys: u64, virt: u64) u64 {
+    const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
+    const pml4e = pml4.entries[(virt >> 39) & 0x1FF];
+    if ((pml4e & PAGE_PRESENT) == 0) return 0;
+    const pdpt: *PageTable = @ptrFromInt((pml4e & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    const pdpte = pdpt.entries[(virt >> 30) & 0x1FF];
+    if ((pdpte & PAGE_PRESENT) == 0) return 0;
+    const pd: *PageTable = @ptrFromInt((pdpte & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    const pde = pd.entries[(virt >> 21) & 0x1FF];
+    if ((pde & PAGE_PRESENT) == 0) return 0;
+    const pt: *PageTable = @ptrFromInt((pde & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    return pt.entries[(virt >> 12) & 0x1FF];
+}
+
+/// Set PAGE_USER on every intermediate entry along the path to `virt`.
+/// Required when subtables were created supervisor-only (e.g. UEFI runtime
+/// identity mappings) before user pages were mapped beneath them.
+pub fn allowUserAccess(pml4_phys: u64, virt: u64) bool {
+    const pml4: *PageTable = @ptrFromInt(pml4_phys + hhdm_base);
+    const pml4e = &pml4.entries[(virt >> 39) & 0x1FF];
+    if ((pml4e.* & PAGE_PRESENT) == 0) return false;
+    pml4e.* |= PAGE_USER;
+    const pdpt: *PageTable = @ptrFromInt((pml4e.* & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    const pdpte = &pdpt.entries[(virt >> 30) & 0x1FF];
+    if ((pdpte.* & PAGE_PRESENT) == 0) return false;
+    pdpte.* |= PAGE_USER;
+    const pd: *PageTable = @ptrFromInt((pdpte.* & 0x000F_FFFF_FFFF_F000) + hhdm_base);
+    const pde = &pd.entries[(virt >> 21) & 0x1FF];
+    if ((pde.* & PAGE_PRESENT) == 0) return false;
+    pde.* |= PAGE_USER;
+    return true;
+}
+
 pub fn protectPage(pml4_phys: u64, virt: u64, prot: usize) bool {
     const pml4_idx = (virt >> 39) & 0x1FF;
     const pdpt_idx = (virt >> 30) & 0x1FF;

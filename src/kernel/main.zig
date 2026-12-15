@@ -31,6 +31,7 @@ const parser_mod = @import("../macros/parser.zig");
 const compiler_mod = @import("../macros/compiler.zig");
 const supervisor_mod = @import("supervisor.zig");
 const abi_mod = @import("abi.zig");
+const elf_loader = @import("elf_loader.zig");
 const actor_lifecycle = @import("actor_lifecycle.zig");
 const ps2_kbd_mod = @import("drivers/ps2_kbd.zig");
 const pci_mod = @import("drivers/pci.zig");
@@ -69,6 +70,7 @@ var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
 var global_sched: ?*fiber_mod.Scheduler = null;
+var global_kernel_allocator: std.mem.Allocator = undefined;
 var global_virtio_blk: ?virtio_blk_mod.VirtioBlkDevice = null;
 var global_virtio_blk_dev: ?block_mod.BlockDevice = null;
 var global_nvme: ?nvme_mod.NvmeDevice = null;
@@ -303,6 +305,11 @@ fn onFiberContextSwitch(maybe_fib: ?*fiber_mod.Fiber) void {
             const act_ctx: *actor_lifecycle.ActorThreadContext = @ptrCast(@alignCast(fib.user_data.?));
             act_id = act_ctx.actor.id;
             pt_base = act_ctx.actor.page_table_base;
+        }
+        if (fib.entry == actor_lifecycle.ring3Thread and fib.user_data != null) {
+            const r3_ctx: *actor_lifecycle.Ring3ThreadContext = @ptrCast(@alignCast(fib.user_data.?));
+            act_id = r3_ctx.actor.id;
+            pt_base = r3_ctx.actor.page_table_base;
         }
     }
     smp.global_topology.getCurrentCore().current_actor_id = act_id;
@@ -818,6 +825,7 @@ pub export fn kmain(boot_info: *const BootInfo) callconv(.c) noreturn {
 
     var fba = std.heap.FixedBufferAllocator.init(&kernel_heap);
     const allocator = fba.allocator();
+    global_kernel_allocator = allocator;
     syscall.setAllocator(allocator);
 
     initStorage(boot_info, allocator);
@@ -859,11 +867,36 @@ fn broadcastP2pBeacon() usize {
     return abi_mod.net_abi.sendUdpBroadcast(port, &beacon_buf);
 }
 
+fn initRing3Proof() void {
+    const code = [_]u8{ 0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B };
+    var elf_buf: [4096]u8 = undefined;
+    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x400000) catch return;
+    const id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "ring3proof", elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 proof spawn failed: ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return;
+    };
+    serial.writeString("[kernel] Ring-3 ELF actor spawned id=");
+    serial.writeDec(id);
+    serial.writeString("\n");
+}
+
 fn serviceWorker(ctx: ?*anyopaque) void {
     _ = ctx;
     var last_beacon_cycles: u64 = 0;
+    var ring3_started = false;
+    var ring3_logged = false;
     while (true) {
         var work: usize = 0;
+        if (!ring3_started) {
+            ring3_started = true;
+            initRing3Proof();
+        }
+        if (ring3_started and !ring3_logged and syscall.ring3_yield_total.load(.monotonic) >= 2) {
+            ring3_logged = true;
+            serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
+        }
         work += abi_mod.net_abi.poll();
         const current_cycles = io.rdtsc();
         if (last_beacon_cycles == 0 or current_cycles >= last_beacon_cycles + 500_000_000) {
