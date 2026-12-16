@@ -79,10 +79,7 @@ var global_virtio_blk_dev: ?block_mod.BlockDevice = null;
 var global_nvme: ?nvme_mod.NvmeDevice = null;
 var global_nvme_blk_dev: ?block_mod.BlockDevice = null;
 var global_block_device: ?block_mod.BlockDevice = null;
-var global_block_cache: ?*block_cache_mod.BlockCache = null;
-var global_cas: ?*cas_mod.CasEngine = null;
 var global_rebuild: ?rebuild_mod.RebuildEngine = null;
-var global_bundle_data: ?[]const u8 = null;
 
 fn kernelPanic(stage: []const u8) noreturn {
     asm volatile ("cli");
@@ -342,35 +339,12 @@ fn spawnActorFromCode(allocator: std.mem.Allocator, name: []const u8, source: []
     return actor_lifecycle.spawnActorFromCode(allocator, name, source);
 }
 
-fn casPutBridge(data: []const u8, out_hex: *[64]u8) anyerror!void {
-    // Ring-3 storaged daemon is authoritative at runtime; the kernel
-    // CasEngine below is the boot-time fallback (pre-spawn, host tests).
-    if (abi_mod.storage_abi.bridgeCasStore(data, out_hex)) |_| {
-        return;
-    } else |_| {}
-    if (global_cas == null) return error.NoStorage;
-    const dev = if (global_block_device != null) &global_block_device.? else null;
-    const hash = try global_cas.?.putChunk(.raw_blob, data, dev);
-    cas_chunk_mod.formatHexHash(&hash, out_hex);
-}
-
 fn probeCasPutBridge(hash: *const [32]u8, data: []const u8) bool {
     _ = hash;
     var out_hex: [64]u8 = undefined;
-    casPutBridge(data, &out_hex) catch return false;
+    abi_mod.storage_abi.casPutBridge(data, &out_hex) catch return false;
     _ = catalog_abi.writeProbeTranscript(data);
     return true;
-}
-
-fn casGetBridge(hex_hash: []const u8, out_buf: []u8) anyerror!usize {
-    if (abi_mod.storage_abi.bridgeCasLoad(hex_hash, out_buf)) |n| {
-        return n;
-    } else |_| {}
-    if (global_cas == null) return error.NoStorage;
-    const dev = if (global_block_device != null) &global_block_device.? else null;
-    var raw_hash: [cas_chunk_mod.HASH_SIZE]u8 = undefined;
-    try cas_chunk_mod.parseHexHash(hex_hash, &raw_hash);
-    return try global_cas.?.getChunk(&raw_hash, out_buf, dev);
 }
 
 /// Exposed to storage provisioning so a target ESP receives a real synthesized kernel
@@ -379,41 +353,18 @@ fn genesisBundleBytes() []const u8 {
     return EMBEDDED_GENESIS_BUNDLE;
 }
 
-fn persistCatalogRootBridge(root: *const [cas_chunk_mod.HASH_SIZE]u8) anyerror!void {
-    const cas = global_cas orelse return error.NoStorage;
-    const dev = if (global_block_device != null) &global_block_device.? else null;
-    try catalog_root_mod.persist(cas, dev, root);
-}
-
-fn restoreCatalogFromCas(allocator: std.mem.Allocator) bool {
-    const cas = global_cas orelse return false;
-    const dev = if (global_block_device != null) &global_block_device.? else null;
-    return catalog_root_mod.restore(cas, dev, allocator);
-}
-
 fn persistActorBridge(actor_id: u32, out_hex: *[64]u8) anyerror!void {
-    if (global_cas == null) return error.NoStorage;
-    const actor = global_registry.get(actor_id) orelse return error.ActorNotFound;
-    defer actor.release();
-    const src = actor.source orelse return error.NoSourceRecorded;
-    const dev = if (global_block_device != null) &global_block_device.? else null;
-    const hash = try global_cas.?.putChunk(.actor_source, src, dev);
-    cas_chunk_mod.formatHexHash(&hash, out_hex);
-    serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mpersist\x1b[90m: \x1b[97mActor \x1b[0m");
-    serial.writeDec(actor_id);
-    serial.writeString(" \x1b[97mcas hash \x1b[0m");
-    serial.writeString(out_hex);
-    serial.writeString("\n");
+    return abi_mod.storage_abi.persistActorBridge(&global_registry, actor_id, out_hex);
 }
 
 fn spawnCasBridge(allocator: std.mem.Allocator, hex_hash: []const u8) anyerror!u32 {
-    if (global_cas == null) return error.NoStorage;
+    const cas = abi_mod.storage_abi.fallback_cas orelse return error.NoStorage;
     const dev = if (global_block_device != null) &global_block_device.? else null;
     var raw_hash: [cas_chunk_mod.HASH_SIZE]u8 = undefined;
     try cas_chunk_mod.parseHexHash(hex_hash, &raw_hash);
     const code_buf = try allocator.alloc(u8, cas_mod.MAX_CHUNK_PAYLOAD_SIZE);
     defer allocator.free(code_buf);
-    const len = try global_cas.?.getChunk(&raw_hash, code_buf, dev);
+    const len = try cas.getChunk(&raw_hash, code_buf, dev);
     return spawnActorFromCode(allocator, "cas_restored", code_buf[0..len]);
 }
 
@@ -455,52 +406,18 @@ fn initBlkDevice(blk_pci: pci_mod.PciDevice, boot_info: *const BootInfo) bool {
     return true;
 }
 
-fn initFallbackCas(allocator: std.mem.Allocator, dev: ?*block_mod.BlockDevice) void {
-    const cache_ptr = allocator.create(block_cache_mod.BlockCache) catch return;
-    cache_ptr.* = block_cache_mod.BlockCache.init(allocator) catch return;
-    global_block_cache = cache_ptr;
-
-    const total_secs = if (dev != null) dev.?.total_sectors else 0;
-    const cas_ptr = allocator.create(cas_mod.CasEngine) catch return;
-    cas_ptr.* = cas_mod.CasEngine.init(
-        global_block_cache.?,
-        dev,
-        total_secs,
-    ) catch return;
-    global_cas = cas_ptr;
-
-    global_rebuild = rebuild_mod.RebuildEngine.init(global_cas.?, null, null);
-    abi_mod.setRebuildEngine(&global_rebuild.?);
-    serial.writeStatusOk("cas ", "BLAKE3 Content-Addressed Storage engine ready");
-}
-
 fn initStorageEngines(allocator: std.mem.Allocator) void {
     const dev = if (global_block_device != null) &global_block_device.? else null;
-    // Publish the boot device to the cap-gated dev_read/dev_write
-    // syscalls backing the Ring-3 storaged daemon.
+    // Publish the boot device to the cap-gated dev syscalls and the
+    // fallback CAS engine owned by storage_abi (storaged excision).
     syscall.setBlockDevice(dev);
-    if (dev == null) {
-        initFallbackCas(allocator, dev);
-        return;
+    abi_mod.storage_abi.setBlockDeviceRef(dev);
+    _ = abi_mod.storage_abi.initDaemon(allocator, dev) catch {};
+    if (abi_mod.storage_abi.initFallbackCas(allocator, dev)) |cas| {
+        global_rebuild = rebuild_mod.RebuildEngine.init(cas, null, null);
+        abi_mod.setRebuildEngine(&global_rebuild.?);
+        serial.writeStatusOk("strd", "Userland storage daemon active (CAS + VirtIO/NVMe)");
     }
-
-    const cas = abi_mod.storage_abi.initDaemon(allocator, dev) catch |err| {
-        serial.writeString("[kernel] StorageDaemon init failed: ");
-        serial.writeString(@errorName(err));
-        serial.writeString("\n");
-        initFallbackCas(allocator, dev);
-        return;
-    } orelse {
-        initFallbackCas(allocator, dev);
-        return;
-    };
-
-    global_block_cache = abi_mod.storage_abi.getOwnedBlockCache();
-    global_cas = cas;
-    global_rebuild = rebuild_mod.RebuildEngine.init(cas, null, null);
-    abi_mod.setRebuildEngine(&global_rebuild.?);
-    serial.writeStatusOk("cas ", "BLAKE3 Content-Addressed Storage engine ready");
-    serial.writeStatusOk("strd", "Userland storage daemon active (CAS + VirtIO/NVMe)");
 }
 
 const NvmeDmaPages = struct {
@@ -564,9 +481,9 @@ fn initStorage(boot_info: *const BootInfo, allocator: std.mem.Allocator) void {
     initStorageEngines(allocator);
     probe_ladder_mod.cas_put_transcript_fn = probeCasPutBridge;
     abi_mod.storage_abi.boot_bundle_fn = genesisBundleBytes;
-    catalog_abi.setStorageContext(casPutBridge, casGetBridge, abi_mod.checkCallerAuthority);
-    catalog_abi.persist_root_fn = persistCatalogRootBridge;
-    _ = restoreCatalogFromCas(allocator);
+    catalog_abi.setStorageContext(abi_mod.storage_abi.casPutBridge, abi_mod.storage_abi.casGetBridge, abi_mod.checkCallerAuthority);
+    catalog_abi.persist_root_fn = abi_mod.storage_abi.persistCatalogRootBridge;
+    _ = abi_mod.storage_abi.restoreCatalogFromCas(allocator);
 }
 
 fn initNetwork(boot_info: *const BootInfo, cspace: *cspace_mod.CSpace) void {
@@ -612,12 +529,12 @@ fn registerGenesisHardwareCaps(genesis: *actor_mod.Actor) !void {
             .data_size = @sizeOf(virtio_net_mod.VirtioNetDevice),
         });
     }
-    if (global_cas != null) {
+    if (abi_mod.storage_abi.fallback_cas != null) {
         _ = try genesis.insertCap(.{
             .cap_type = .storage_device,
             .rights = cap_mod.Rights.ALL,
             .object_id = CAP_OBJ_STORAGE,
-            .data_addr = @intFromPtr(global_cas.?),
+            .data_addr = @intFromPtr(abi_mod.storage_abi.fallback_cas.?),
             .data_size = @sizeOf(cas_mod.CasEngine),
         });
     }
@@ -675,31 +592,6 @@ fn buildFallbackGenesisChunk(allocator: std.mem.Allocator) !*chunk_mod.Chunk {
     return chunk;
 }
 
-fn bundleReadBridge(name: []const u8) ?[]const u8 {
-    const raw = global_bundle_data orelse return null;
-    const reader = bundle_mod.BundleReader.init(raw) catch return null;
-    return reader.findData(name);
-}
-
-fn bundleListBridge(prefix: []const u8, out_buf: []u8) usize {
-    const raw = global_bundle_data orelse return 0;
-    const reader = bundle_mod.BundleReader.init(raw) catch return 0;
-    var written: usize = 0;
-    var i: usize = 0;
-    while (i < reader.header.entry_count) : (i += 1) {
-        const entry = reader.getEntry(i) orelse break;
-        const tag = entry.getTag();
-        if (prefix.len == 0 or std.mem.startsWith(u8, tag, prefix)) {
-            if (written + tag.len + 1 <= out_buf.len) {
-                @memcpy(out_buf[written .. written + tag.len], tag);
-                out_buf[written + tag.len] = '\n';
-                written += tag.len + 1;
-            }
-        }
-    }
-    return written;
-}
-
 fn getCurrentActorBridge() ?*actor_mod.Actor {
     const sched = global_sched orelse return null;
     const fib = sched.current orelse return null;
@@ -713,7 +605,7 @@ fn loadGenesisChunk(allocator: std.mem.Allocator, boot_info: *const BootInfo, ge
         @as([*]const u8, @ptrFromInt(boot_info.bundle_base))[0..boot_info.bundle_size]
     else
         EMBEDDED_GENESIS_BUNDLE;
-    global_bundle_data = raw_bundle;
+    abi_mod.storage_abi.setBundleData(raw_bundle);
 
     const reader = bundle_mod.BundleReader.init(raw_bundle) catch {
         serial.writeStatusWarn("mcb ", "BundleReader failed. Using fallback chunk");
@@ -766,14 +658,14 @@ fn createAbiContext(genesis: *actor_mod.Actor, ipc_ring: *ipc_mod.RingBuffer) ab
         .kbd_ctrl = &global_kbd,
         .ai_inference_fn = abi_mod.ai_abi.dispatchPrompt,
         .spawn_code_fn = spawnActorFromCode,
-        .cas_put_fn = casPutBridge,
-        .cas_get_fn = casGetBridge,
+        .cas_put_fn = abi_mod.storage_abi.casPutBridge,
+        .cas_get_fn = abi_mod.storage_abi.casGetBridge,
         .persist_actor_fn = persistActorBridge,
         .spawn_cas_fn = spawnCasBridge,
         .grant_cap_fn = grantCapBridge,
         .telemetry_fn = telemetryBridge,
-        .bundle_read_fn = bundleReadBridge,
-        .bundle_list_fn = bundleListBridge,
+        .bundle_read_fn = abi_mod.storage_abi.bundleReadBridge,
+        .bundle_list_fn = abi_mod.storage_abi.bundleListBridge,
         .current_actor_fn = getCurrentActorBridge,
         .frame_info_fn = frameInfoBridge,
         .irq_ack_fn = irqAckBridge,
@@ -882,7 +774,7 @@ fn runScheduler(allocator: std.mem.Allocator, genesis: *actor_mod.Actor, genesis
     sched.on_fiber_terminated = actor_lifecycle.cleanupRing3Fiber;
     global_sched = &sched;
     const genesis_act_ctx = createGenesisContext(allocator, genesis, genesis_vm);
-    actor_lifecycle.init(&sched, &global_registry, abi_mod.window_abi.getFramebuffer(), bundleReadBridge);
+    actor_lifecycle.init(&sched, &global_registry, abi_mod.window_abi.getFramebuffer(), abi_mod.storage_abi.bundleReadBridge);
     _ = sched.spawn(actor_lifecycle.actorThread, genesis_act_ctx) catch kernelPanic("fiber_spawn");
     _ = sched.spawn(serviceWorker, null) catch kernelPanic("service_spawn");
     sched.run();
@@ -897,30 +789,8 @@ fn broadcastP2pBeacon() usize {
     return abi_mod.net_abi.sendUdpBroadcast(port, &beacon_buf);
 }
 
-fn spawnProofActor() bool {
-    // endbr64; mov eax,14; syscall (yield 1); mov eax,1; syscall
-    // (actor_count); cmpq $1,%rax; jge ok; ud2 (fail: return clobbered);
-    // ok: push %rax; pop %rcx (exercise user stack); mov eax,14;
-    // syscall (yield 2); ud2 (contained by supervisor trap).
-    const code = [_]u8{ 0xF3, 0x0F, 0x1E, 0xFA, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0xB8, 0x01, 0, 0, 0, 0x0F, 0x05, 0x48, 0x83, 0xF8, 0x01, 0x7D, 0x02, 0x0F, 0x0B, 0x50, 0x59, 0xB8, 0x0E, 0, 0, 0, 0x0F, 0x05, 0x0F, 0x0B };
-    var elf_buf: [4096]u8 = undefined;
-    // Load address sits far above the UEFI identity RAM window: mapping
-    // over a cloned supervisor leaf is rejected as a collision.
-    const elf = elf_loader.buildMinimalElf(&elf_buf, &code, 0x0000_6000_0000_0000) catch return false;
-    const id = actor_lifecycle.spawnRing3Actor(global_kernel_allocator, "ring3proof", elf) catch |err| {
-        serial.writeString("[kernel] Ring-3 proof spawn failed: ");
-        serial.writeString(@errorName(err));
-        serial.writeString("\n");
-        return false;
-    };
-    serial.writeString("[kernel] Ring-3 ELF actor spawned id=");
-    serial.writeDec(id);
-    serial.writeString("\n");
-    return true;
-}
-
 fn initRing3Proof() void {
-    if (!spawnProofActor()) return;
+    if (!ring3_pilots.spawnProofActor(global_kernel_allocator)) return;
     ring3_pilots.spawnAll(global_kernel_allocator);
     if (global_ai_cfg) |*cfg| ring3_pilots.sendAidConfig(cfg);
     if (abi_mod.window_abi.getStoredFbInfo()) |info| ring3_pilots.sendGopConfig(info);

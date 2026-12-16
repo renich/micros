@@ -12,6 +12,11 @@ const block = @import("../drivers/block.zig");
 const gpt = @import("../drivers/gpt.zig");
 const fat32 = @import("fat32.zig");
 const cas_mod = @import("cas.zig");
+const cas_chunk_mod = @import("chunk.zig");
+const catalog_root_mod = @import("catalog_root.zig");
+const bundle_mod = @import("../bundle.zig");
+const actor_mod = @import("../actor.zig");
+const serial = @import("../serial.zig");
 const rebuild = @import("rebuild.zig");
 const pe_emitter = @import("../../boot/pe_emitter.zig");
 const bundle_writer = @import("bundle_writer.zig");
@@ -41,6 +46,102 @@ pub fn initDaemon(allocator: std.mem.Allocator, dev: ?*block.BlockDevice) !?*cas
 }
 
 pub fn deinitDaemon() void {}
+
+/// Boot fallback CAS engine (mechanism retained in Ring 0 for
+/// pre-spawn boot). The Ring-3 storaged daemon is authoritative at
+/// runtime once spawned; bridges try it first, then this engine.
+pub var fallback_cas: ?*cas_mod.CasEngine = null;
+var fallback_cache: ?*block_cache_mod.BlockCache = null;
+var block_device_ref: ?*block.BlockDevice = null;
+var genesis_bundle_data: ?[]const u8 = null;
+
+pub fn setBlockDeviceRef(dev: ?*block.BlockDevice) void {
+    block_device_ref = dev;
+}
+
+pub fn setBundleData(data: ?[]const u8) void {
+    genesis_bundle_data = data;
+}
+
+pub fn initFallbackCas(allocator: std.mem.Allocator, dev: ?*block.BlockDevice) ?*cas_mod.CasEngine {
+    const cache_ptr = allocator.create(block_cache_mod.BlockCache) catch return null;
+    cache_ptr.* = block_cache_mod.BlockCache.init(allocator) catch return null;
+    fallback_cache = cache_ptr;
+    const total_secs = if (dev != null) dev.?.total_sectors else 0;
+    const cas_ptr = allocator.create(cas_mod.CasEngine) catch return null;
+    cas_ptr.* = cas_mod.CasEngine.init(fallback_cache.?, dev, total_secs) catch return null;
+    fallback_cas = cas_ptr;
+    serial.writeStatusOk("cas ", "BLAKE3 Content-Addressed Storage engine ready");
+    return cas_ptr;
+}
+
+pub fn casPutBridge(data: []const u8, out_hex: *[64]u8) anyerror!void {
+    if (bridgeCasStore(data, out_hex)) |_| {
+        return;
+    } else |_| {}
+    const cas = fallback_cas orelse return error.NoStorage;
+    const hash = try cas.putChunk(.raw_blob, data, block_device_ref);
+    cas_chunk_mod.formatHexHash(&hash, out_hex);
+}
+
+pub fn casGetBridge(hex_hash: []const u8, out_buf: []u8) anyerror!usize {
+    if (bridgeCasLoad(hex_hash, out_buf)) |n| {
+        return n;
+    } else |_| {}
+    const cas = fallback_cas orelse return error.NoStorage;
+    var raw_hash: [cas_chunk_mod.HASH_SIZE]u8 = undefined;
+    try cas_chunk_mod.parseHexHash(hex_hash, &raw_hash);
+    return try cas.getChunk(&raw_hash, out_buf, block_device_ref);
+}
+
+pub fn persistCatalogRootBridge(root: *const [cas_chunk_mod.HASH_SIZE]u8) anyerror!void {
+    const cas = fallback_cas orelse return error.NoStorage;
+    try catalog_root_mod.persist(cas, block_device_ref, root);
+}
+
+pub fn restoreCatalogFromCas(allocator: std.mem.Allocator) bool {
+    const cas = fallback_cas orelse return false;
+    return catalog_root_mod.restore(cas, block_device_ref, allocator);
+}
+
+pub fn persistActorBridge(registry: *actor_mod.ActorRegistry, actor_id: u32, out_hex: *[64]u8) anyerror!void {
+    const cas = fallback_cas orelse return error.NoStorage;
+    const actor = registry.get(actor_id) orelse return error.ActorNotFound;
+    defer actor.release();
+    const src = actor.source orelse return error.NoSourceRecorded;
+    const hash = try cas.putChunk(.actor_source, src, block_device_ref);
+    cas_chunk_mod.formatHexHash(&hash, out_hex);
+    serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mpersist\x1b[90m: \x1b[97mActor \x1b[0m");
+    serial.writeDec(actor_id);
+    serial.writeString(" \x1b[97mcas hash \x1b[0m");
+    serial.writeString(out_hex);
+    serial.writeString("\n");
+}
+
+pub fn bundleReadBridge(name: []const u8) ?[]const u8 {
+    const raw = genesis_bundle_data orelse return null;
+    const reader = bundle_mod.BundleReader.init(raw) catch return null;
+    return reader.findData(name);
+}
+
+pub fn bundleListBridge(prefix: []const u8, out_buf: []u8) usize {
+    const raw = genesis_bundle_data orelse return 0;
+    const reader = bundle_mod.BundleReader.init(raw) catch return 0;
+    var written: usize = 0;
+    var i: usize = 0;
+    while (i < reader.header.entry_count) : (i += 1) {
+        const entry = reader.getEntry(i) orelse break;
+        const tag = entry.getTag();
+        if (prefix.len == 0 or std.mem.startsWith(u8, tag, prefix)) {
+            if (written + tag.len + 1 <= out_buf.len) {
+                @memcpy(out_buf[written .. written + tag.len], tag);
+                out_buf[written + tag.len] = '\n';
+                written += tag.len + 1;
+            }
+        }
+    }
+    return written;
+}
 
 pub fn getOwnedBlockCache() ?*block_cache_mod.BlockCache {
     return null;
