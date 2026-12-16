@@ -26,6 +26,7 @@ var aid_id: ?u32 = null;
 var gopd_id: ?u32 = null;
 var pkgd_ready: bool = false;
 var p2pd_ready: bool = false;
+var storaged_ready: bool = false;
 var bulk_done: bool = false;
 var bulk_rx = bulk.Reassembler{};
 var bulk_buf: [512]u8 = undefined;
@@ -77,14 +78,45 @@ pub fn p2pdReady() bool {
     return p2pd_ready;
 }
 
+pub fn storagedReady() bool {
+    return storaged_ready;
+}
+
+fn storagedDone() bool {
+    // storaged is a long-lived serving daemon after its pilot proof:
+    // done means it reported readiness and is still registered alive.
+    if (!storaged_ready) return false;
+    const aid = storaged_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
+}
+
 pub fn allDone() bool {
-    return pkgdDone() and p2pdDone() and
-        actorDone(storaged_id) and actorDone(netd_id) and
-        actorDone(aid_id) and actorDone(gopd_id);
+    return pkgdDone() and p2pdDone() and storagedDone() and
+        actorDone(netd_id) and actorDone(aid_id) and actorDone(gopd_id);
 }
 
 fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
     const pid = actor_lifecycle.spawnRing3Actor(alloc, name, elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
+        serial.writeString(name);
+        serial.writeString(": ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return null;
+    };
+    serial.writeString("[kernel] Ring-3 ");
+    serial.writeString(name);
+    serial.writeString(" actor spawned id=");
+    serial.writeDec(pid);
+    serial.writeString("\n");
+    return pid;
+}
+
+fn spawnStoragedPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
+    const pid = actor_lifecycle.spawnRing3StoragedActor(alloc, name, elf) catch |err| {
         serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
         serial.writeString(name);
         serial.writeString(": ");
@@ -112,8 +144,9 @@ pub fn spawnAll(alloc: std.mem.Allocator) void {
     p2pd_id = spawnPilot("p2pd-ring3", p2pd_ring3_elf, alloc);
     if (p2pd_id == null) return;
     ipc_ring.p2pd_daemon_id = p2pd_id;
-    storaged_id = spawnPilot("storaged-ring3", storaged_ring3_elf, alloc);
+    storaged_id = spawnStoragedPilot("storaged-ring3", storaged_ring3_elf, alloc);
     if (storaged_id == null) return;
+    ipc_ring.storaged_daemon_id = storaged_id;
     netd_id = spawnPilot("netd-ring3", netd_ring3_elf, alloc);
     if (netd_id == null) return;
     aid_id = spawnPilot("aid-ring3", aid_ring3_elf, alloc);
@@ -142,6 +175,7 @@ pub fn drainGenesisIpc() void {
         }
         if (std.mem.eql(u8, payload, "PKD3IPC!")) pkgd_ready = true;
         if (std.mem.eql(u8, payload, "P2D3IPC!")) p2pd_ready = true;
+        if (std.mem.eql(u8, payload, "STO3IPC!")) storaged_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
         serial.writeString(payload);
         serial.writeString("\n");

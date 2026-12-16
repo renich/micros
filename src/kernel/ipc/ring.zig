@@ -363,6 +363,9 @@ pub var pkgd_daemon_id: ?u32 = null;
 /// Ring-3 p2pd daemon actor id, published by ring3_pilots at spawn.
 pub var p2pd_daemon_id: ?u32 = null;
 
+/// Ring-3 storaged daemon actor id, published by ring3_pilots at spawn.
+pub var storaged_daemon_id: ?u32 = null;
+
 /// Dedicated bridge mailbox actor id (ring3_pilots spawns it first).
 /// Bridge replies go here so the genesis supervisor drain (slot 0)
 /// never competes with bridge polls for the same inbox.

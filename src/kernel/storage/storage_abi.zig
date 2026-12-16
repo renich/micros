@@ -20,48 +20,127 @@ const io = @import("../arch/x86_64/io.zig");
 const cap_mod = @import("../cap/capability.zig");
 const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
-const storaged_mod = @import("../../userland/storaged/storaged.zig");
 const block_cache_mod = @import("block_cache.zig");
+const ring_mod = @import("../ipc/ring.zig");
+const bulk_mod = @import("../../libmicros/bulk.zig");
+const fiber_mod = @import("../../macros/fiber.zig");
 
 /// Genesis CSpace object id for the storage device (assigned in kernel main).
 pub const STORAGE_OBJECT_ID: u32 = 5;
 pub const STORAGE_IRQ_OBJECT_ID: u32 = 14;
 
-var owned_daemon: ?storaged_mod.StorageDaemon = null;
-
+// Excised daemon boundary: the runtime CAS engine now lives in the
+// Ring-3 storaged serving daemon (src/ring3_storaged_main.zig).
+// initDaemon reports absence so boot retains the kernel CasEngine as
+// the fallback mechanism; runtime CAS traffic uses the bulk bridge
+// below and fails closed when the daemon is absent or unresponsive.
 pub fn initDaemon(allocator: std.mem.Allocator, dev: ?*block.BlockDevice) !?*cas_mod.CasEngine {
-    if (owned_daemon) |*existing| return existing.cas_engine;
-    const storage_cap = cap_mod.Capability{
-        .cap_type = .storage_device,
-        .rights = Rights.READ | Rights.WRITE,
-        .object_id = STORAGE_OBJECT_ID,
-        .data_addr = if (dev != null) @intFromPtr(dev.?) else 0,
-        .data_size = if (dev != null) @sizeOf(block.BlockDevice) else 0,
-    };
-    const irq_cap = cap_mod.Capability{
-        .cap_type = .irq_endpoint,
-        .rights = Rights.WRITE,
-        .object_id = STORAGE_IRQ_OBJECT_ID,
-        .data_addr = 0,
-        .data_size = 0,
-    };
-    owned_daemon = try storaged_mod.StorageDaemon.init(allocator, dev, storage_cap, irq_cap);
-    return owned_daemon.?.cas_engine;
+    _ = allocator;
+    _ = dev;
+    return null;
 }
 
-pub fn deinitDaemon() void {
-    if (owned_daemon) |*daemon| daemon.deinit();
-    owned_daemon = null;
-}
+pub fn deinitDaemon() void {}
 
 pub fn getOwnedBlockCache() ?*block_cache_mod.BlockCache {
-    const daemon = owned_daemon orelse return null;
-    return daemon.block_cache;
+    return null;
 }
 
 pub fn processClientIpc() usize {
-    if (owned_daemon) |*daemon| return daemon.processClientIpc();
     return 0;
+}
+
+pub const BRIDGE_MAX_PAYLOAD: usize = 4096;
+
+var bridge_req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
+var bridge_reply_rx = bulk_mod.Reassembler{};
+var bridge_reply_buf: [BRIDGE_MAX_PAYLOAD + 8]u8 = undefined;
+var bridge_req_buf: [BRIDGE_MAX_PAYLOAD + 8]u8 = undefined;
+
+fn bridgeBulkSend(dest: u32, msg_id: u16, payload: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const end = @min(offset + bulk_mod.CHUNK_DATA_MAX, payload.len);
+        var frame: [bulk_mod.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk_mod.encodeChunk(
+            &frame,
+            msg_id,
+            @intCast(offset),
+            @intCast(payload.len),
+            payload[offset..end],
+        );
+        if (!ring_mod.sendToActor(dest, frame[0..flen])) return false;
+        offset = end;
+    }
+    return true;
+}
+
+const BridgePoll = union(enum) { pending, failed, complete: usize };
+
+fn bridgePollReply(mailbox: u32, req_id: u16, kind: u8, out: []u8) BridgePoll {
+    var frame: ring_mod.MessageFrame = undefined;
+    if (!ring_mod.recvFromSlot(mailbox, &frame)) return .pending;
+    const n: usize = @min(frame.payload_len, frame.payload.len);
+    const p = frame.payload[0..n];
+    if (n == 0 or p[0] != bulk_mod.BULK_KIND) return .pending;
+    if (bridge_reply_rx.feed(p, &bridge_reply_buf) != .complete) return .pending;
+    const reply = bridge_reply_buf[0..bridge_reply_rx.total];
+    const done_id = bridge_reply_rx.msg_id;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    if (done_id != req_id) return .pending;
+    if (reply.len < 4 or reply[0] != kind or reply[3] != 0) return .failed;
+    const dn = @min(reply.len - 4, out.len);
+    @memcpy(out[0..dn], reply[4..][0..dn]);
+    return .{ .complete = dn };
+}
+
+/// One bulk roundtrip to the Ring-3 storaged daemon. Kinds: 1 = CAS
+/// store (data -> hex64 reply), 2 = CAS load (hex64 -> data reply).
+/// Returns the reply data length copied into `out`, or null when the
+/// daemon is absent, unresponsive, or reports failure. Single-flight:
+/// cooperative callers must not overlap bridge calls.
+fn bridgeBulkCall(kind: u8, data: []const u8, out: []u8) ?usize {
+    const dest = ring_mod.storaged_daemon_id orelse return null;
+    const mailbox = ring_mod.bridge_actor_id orelse return null;
+    if (data.len > BRIDGE_MAX_PAYLOAD) return null;
+    const req_id = bridge_req_counter.fetchAdd(1, .monotonic);
+    bridge_req_buf[0] = kind;
+    bridge_req_buf[1] = @truncate(mailbox);
+    bridge_req_buf[2] = @truncate(mailbox >> 8);
+    @memcpy(bridge_req_buf[3..][0..data.len], data);
+    if (!bridgeBulkSend(dest, req_id, bridge_req_buf[0 .. 3 + data.len])) return null;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    var attempts: usize = 0;
+    while (attempts < 4000) : (attempts += 1) {
+        switch (bridgePollReply(mailbox, req_id, kind, out)) {
+            .pending => {},
+            .failed => return null,
+            .complete => |dn| return dn,
+        }
+        fiber_mod.yield();
+    }
+    return null;
+}
+
+pub fn bridgeCasStore(data: []const u8, out_hex: *[64]u8) !void {
+    const n = bridgeBulkCall(1, data, out_hex) orelse return error.StorageUnavailable;
+    if (n != 64) return error.StorageUnavailable;
+}
+
+pub fn bridgeCasLoad(hex_hash: []const u8, out_buf: []u8) !usize {
+    if (hex_hash.len != 64) return error.InvalidArgs;
+    return bridgeBulkCall(2, hex_hash, out_buf) orelse return error.StorageUnavailable;
+}
+
+/// Boot-time transport proof: store a probe payload through the
+/// bridge and verify the load roundtrip returns identical bytes.
+pub fn bridgeSelfTest() bool {
+    const probe = "micros-storaged-bridge-selftest";
+    var hex_buf: [64]u8 = undefined;
+    bridgeCasStore(probe, &hex_buf) catch return false;
+    var loaded: [probe.len]u8 = undefined;
+    const n = bridgeCasLoad(&hex_buf, &loaded) catch return false;
+    return n == probe.len and std.mem.eql(u8, probe, loaded[0..n]);
 }
 
 pub const MAX_BLOCK_DEVICES: usize = 8;
@@ -459,4 +538,12 @@ test "storage abi daemon ownership fails closed offline" {
     try std.testing.expectEqual(@as(?*cas_mod.CasEngine, null), cas);
     try std.testing.expectEqual(@as(?*block_cache_mod.BlockCache, null), getOwnedBlockCache());
     try std.testing.expectEqual(@as(usize, 0), processClientIpc());
+}
+
+test "storage abi bulk bridge fails closed offline" {
+    var hex_buf: [64]u8 = undefined;
+    try std.testing.expectError(error.StorageUnavailable, bridgeCasStore("probe", &hex_buf));
+    var out: [16]u8 = undefined;
+    try std.testing.expectError(error.StorageUnavailable, bridgeCasLoad(&hex_buf, &out));
+    try std.testing.expect(!bridgeSelfTest());
 }

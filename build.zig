@@ -146,8 +146,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(p2pd_ring3_exe);
 
     // Ring-3 storaged pilot (same link discipline; pure CAS chunk logic).
+    // Root at src/ so relative imports span kernel/ and userland/ trees.
     const storaged_ring3_mod = b.createModule(.{
-        .root_source_file = b.path("src/userland/storaged/ring3_main.zig"),
+        .root_source_file = b.path("src/ring3_storaged_main.zig"),
         .target = ring3_target,
         .optimize = .ReleaseSmall,
         .pic = true,
@@ -158,14 +159,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
         .pic = true,
     });
-    const chunk_mod = b.createModule(.{
-        .root_source_file = b.path("src/kernel/storage/chunk.zig"),
-        .target = ring3_target,
-        .optimize = .ReleaseSmall,
-        .pic = true,
-    });
     storaged_ring3_mod.addImport("libmicros", libmicros_mod_storaged);
-    storaged_ring3_mod.addImport("chunk", chunk_mod);
     storaged_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
     storaged_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     const storaged_ring3_exe = b.addExecutable(.{

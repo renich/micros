@@ -19,6 +19,9 @@ pub const SyscallNumber = enum(u64) {
     yield_cpu = 14,
     frame_info = 15,
     reboot = 17,
+    dev_read = 18,
+    dev_write = 19,
+    dev_sectors = 20,
     _,
 };
 
@@ -34,7 +37,21 @@ pub fn raw(num: SyscallNumber, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) i64 
           [a3] "{rdx}" (a3),
           [a4] "{r10}" (a4),
           [a5] "{r8}" (a5),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+          // The kernel return path zeroes every argument register
+          // (syscall_entry.s) and the syscall instruction clobbers
+          // rcx/r11: declare all of them clobbered so no live value is
+          // allocated to an argument register across the call.
+        : .{
+          .rcx = true,
+          .r11 = true,
+          .rdi = true,
+          .rsi = true,
+          .rdx = true,
+          .r10 = true,
+          .r8 = true,
+          .r9 = true,
+          .memory = true,
+        });
     return ret;
 }
 
@@ -94,6 +111,20 @@ pub fn sendBulk(dest_actor: u64, msg_id: u16, data: []const u8) i64 {
 /// or -1 when the caller's inbox is empty.
 pub fn ipcRecv(buf: []u8) i64 {
     return raw(.ipc_recv, @intFromPtr(buf.ptr), @intCast(buf.len), 0, 0, 0);
+}
+
+/// Device-token sector read (max 8 sectors per call, 512B each).
+/// Requires a storage_device READ capability in the caller's CSpace.
+pub fn devRead(lba: u64, buf: []u8) i64 {
+    return raw(.dev_read, lba, @intFromPtr(buf.ptr), @intCast(buf.len / 512), 0, 0);
+}
+
+pub fn devWrite(lba: u64, buf: []const u8) i64 {
+    return raw(.dev_write, lba, @intFromPtr(buf.ptr), @intCast(buf.len / 512), 0, 0);
+}
+
+pub fn devSectors() i64 {
+    return raw(.dev_sectors, 0, 0, 0, 0, 0);
 }
 
 pub fn frameInfo(frame_idx: u64) i64 {
@@ -290,6 +321,8 @@ test "syscall numbers mirror the kernel ABI" {
     try std.testing.expectEqual(@as(u64, 14), @intFromEnum(SyscallNumber.yield_cpu));
     try std.testing.expectEqual(@as(u64, 15), @intFromEnum(SyscallNumber.frame_info));
     try std.testing.expectEqual(@as(u64, 17), @intFromEnum(SyscallNumber.reboot));
+    try std.testing.expectEqual(@as(u64, 18), @intFromEnum(SyscallNumber.dev_read));
+    try std.testing.expectEqual(@as(u64, 20), @intFromEnum(SyscallNumber.dev_sectors));
 }
 
 test "arena allocator serves bounded allocations and fails closed" {

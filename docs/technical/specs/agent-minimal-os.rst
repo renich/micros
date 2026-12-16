@@ -73,14 +73,18 @@ Each subsystem exits Ring 0 into a standalone Ring-3 daemon held
 in CAS and spawned by the supervisor. Entry is only through its
 typed ABI. Each daemon holds explicit device or endpoint tokens.
 
-* **pkgd** (461 LOC, pilot complete): package registry via
-  ``pkg_abi.zig``. Zero hardware tokens required.
-* **p2pd** (2,131 LOC, order M42.1): mesh gossip and CAS sync via
-  ``p2p_abi.zig``. Holds a filtered network endpoint token.
-* **storaged** (6,374 LOC, order M42.2): FAT32, block cache, CAS
-  store, and bundle format via ``storage_abi.zig``. Holds storage
-  device and DMA buffer tokens. The kernel-resident halves under
-  ``src/kernel/storage/`` and the block drivers move with it.
+* **pkgd** (461 LOC, excised): package registry via
+  ``pkg_abi.zig`` fail-closed IPC bridge. Zero hardware tokens required.
+* **p2pd** (2,131 LOC, order M42.1, excised): mesh gossip and CAS sync via
+  ``p2p_abi.zig`` fail-closed bridge. Holds a filtered network endpoint token.
+* **storaged** (6,374 LOC, order M42.2, excised): FAT32, block cache, CAS
+  store, and bundle format via ``storage_abi.zig`` bulk bridge. The Ring-3
+  daemon owns the runtime CAS engine over cap-gated ``dev_read`` /
+  ``dev_write`` syscalls (storage_device READ|WRITE token, max 8 sectors
+  per call, bounce-buffered); the kernel CasEngine remains only as the
+  pre-spawn boot fallback mechanism. Bulk payloads cap at 4096 bytes.
+  The kernel-resident halves under ``src/kernel/storage/`` and the block
+  drivers move with it in later strikes.
 * **netd** (6,240 LOC, order M42.3): TCP/IP, TLS, DNS, DHCP, and
   HTTP via ``net_abi.zig``. Holds network device and IRQ tokens.
   The kernel-resident halves under ``src/kernel/net/`` move with it.

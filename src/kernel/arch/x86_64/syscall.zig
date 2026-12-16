@@ -11,6 +11,7 @@ const CapType = cap_mod.CapType;
 const Rights = cap_mod.Rights;
 const vmm = @import("../../mem/vmm.zig");
 pub const ipc_mod = @import("../../ipc/ring.zig");
+const block_mod = @import("../../drivers/block.zig");
 const fiber_mod = @import("../../../macros/fiber.zig");
 const smp = @import("../../sched/smp.zig");
 const gdt = @import("gdt.zig");
@@ -33,6 +34,9 @@ pub const SyscallNumber = enum(u64) {
     frame_info = 15,
     irq_ack = 16,
     reboot = 17,
+    dev_read = 18,
+    dev_write = 19,
+    dev_sectors = 20,
     _,
 };
 
@@ -62,6 +66,13 @@ var ipc_inboxes: [actor_mod.MAX_ACTORS]?*ipc_mod.MpscRingBuffer =
     [_]?*ipc_mod.MpscRingBuffer{null} ** actor_mod.MAX_ACTORS;
 var ipc_inbox_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var ipc_sequence: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+pub const MAX_DEV_SECTORS: usize = 8;
+pub var block_device: ?*block_mod.BlockDevice = null;
+
+pub fn setBlockDevice(dev: ?*block_mod.BlockDevice) void {
+    block_device = dev;
+}
+
 pub var frame_info_fn: ?*const fn (usize) ?u64 = null;
 pub var irq_ack_fn: ?*const fn (u8) void = null;
 
@@ -249,6 +260,51 @@ pub fn defaultSyscallRsp() u64 {
     const core = smp.global_topology.getCurrentCore();
     const stack = &syscall_stacks[core.core_id];
     return @intFromPtr(stack.ptr) + stack.len;
+}
+
+fn devUserRangeOk(buf_ptr: u64, len: usize) bool {
+    const USERLAND_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+    if (buf_ptr >= USERLAND_MAX or len > USERLAND_MAX - buf_ptr) return false;
+    const caller = getCallerActor() orelse return false;
+    defer releaseActorRef(caller);
+    if (caller.page_table_base == 0) return true;
+    return vmm.rangeIsUserAccessible(caller.page_table_base, buf_ptr, len);
+}
+
+fn handleDevRead(lba: u64, buf_ptr: u64, sectors: u64) i64 {
+    if (!checkCallerAuthority(.storage_device, Rights.READ)) return -1;
+    if (sectors == 0 or sectors > MAX_DEV_SECTORS) return -3;
+    const dev = block_device orelse return -2;
+    if (lba >= dev.total_sectors or sectors > dev.total_sectors - lba) return -3;
+    const count: usize = @intCast(sectors);
+    const buf_len = count * block_mod.SECTOR_SIZE;
+    if (!devUserRangeOk(buf_ptr, buf_len)) return -3;
+    var bounce: [MAX_DEV_SECTORS * block_mod.SECTOR_SIZE]u8 = undefined;
+    dev.readSectors(lba, count, bounce[0..buf_len]) catch return -4;
+    const user_dst: []u8 = @as([*]u8, @ptrFromInt(buf_ptr))[0..buf_len];
+    @memcpy(user_dst, bounce[0..buf_len]);
+    return @intCast(sectors);
+}
+
+fn handleDevWrite(lba: u64, buf_ptr: u64, sectors: u64) i64 {
+    if (!checkCallerAuthority(.storage_device, Rights.WRITE)) return -1;
+    if (sectors == 0 or sectors > MAX_DEV_SECTORS) return -3;
+    const dev = block_device orelse return -2;
+    if (lba >= dev.total_sectors or sectors > dev.total_sectors - lba) return -3;
+    const count: usize = @intCast(sectors);
+    const buf_len = count * block_mod.SECTOR_SIZE;
+    if (!devUserRangeOk(buf_ptr, buf_len)) return -3;
+    var bounce: [MAX_DEV_SECTORS * block_mod.SECTOR_SIZE]u8 = undefined;
+    const user_src: []const u8 = @as([*]const u8, @ptrFromInt(buf_ptr))[0..buf_len];
+    @memcpy(bounce[0..buf_len], user_src);
+    dev.writeSectors(lba, count, bounce[0..buf_len]) catch return -4;
+    return @intCast(sectors);
+}
+
+fn handleDevSectors() i64 {
+    if (!checkCallerAuthority(.storage_device, Rights.READ)) return -1;
+    const dev = block_device orelse return -2;
+    return @intCast(dev.total_sectors);
 }
 
 pub fn initCore(core_id: u32) void {
@@ -518,6 +574,9 @@ pub export fn kernelSyscallDispatch(
         .ipc_recv => handleIpcRecv(a1, a2),
         .frame_info => handleFrameInfo(a1),
         .irq_ack => handleIrqAck(a1),
+        .dev_read => handleDevRead(a1, a2, a3),
+        .dev_write => handleDevWrite(a1, a2, a3),
+        .dev_sectors => handleDevSectors(),
         .reboot => blk: {
             if (!checkCallerAuthority(.actor_control, Rights.EXECUTE)) {
                 break :blk @as(i64, -1);
@@ -564,6 +623,26 @@ test "syscall dispatch: invalid and unimplemented numbers return -1" {
     try std.testing.expectEqual(@as(i64, -3), kernelSyscallDispatch(@intFromEnum(SyscallNumber.ipc_send), 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(std.math.maxInt(u64), 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -1), kernelSyscallDispatch(1 << 52, 0, 0, 0, 0, 0));
+}
+
+test "dev syscalls fail closed without a registered device" {
+    const allocator = std.testing.allocator;
+    var registry = actor_mod.ActorRegistry.init();
+    setRegistry(&registry);
+    setAllocator(allocator);
+    setActorId(0);
+    defer {
+        actor_mod.active_registry = null;
+        kernel_allocator = null;
+        block_device = null;
+    }
+    const genesis = try registry.spawn(allocator, 0, "genesis", 16, 0);
+    defer registry.terminate(allocator, genesis.id) catch {};
+
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_sectors), 0, 0, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_read), 0, @intFromPtr(&buf), 1, 0, 0));
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_write), 0, @intFromPtr(&buf), 1, 0, 0));
 }
 
 test "ipc send/recv loopback roundtrip" {

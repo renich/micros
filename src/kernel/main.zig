@@ -337,6 +337,11 @@ fn spawnActorFromCode(allocator: std.mem.Allocator, name: []const u8, source: []
 }
 
 fn casPutBridge(data: []const u8, out_hex: *[64]u8) anyerror!void {
+    // Ring-3 storaged daemon is authoritative at runtime; the kernel
+    // CasEngine below is the boot-time fallback (pre-spawn, host tests).
+    if (abi_mod.storage_abi.bridgeCasStore(data, out_hex)) |_| {
+        return;
+    } else |_| {}
     if (global_cas == null) return error.NoStorage;
     const dev = if (global_block_device != null) &global_block_device.? else null;
     const hash = try global_cas.?.putChunk(.raw_blob, data, dev);
@@ -352,6 +357,9 @@ fn probeCasPutBridge(hash: *const [32]u8, data: []const u8) bool {
 }
 
 fn casGetBridge(hex_hash: []const u8, out_buf: []u8) anyerror!usize {
+    if (abi_mod.storage_abi.bridgeCasLoad(hex_hash, out_buf)) |n| {
+        return n;
+    } else |_| {}
     if (global_cas == null) return error.NoStorage;
     const dev = if (global_block_device != null) &global_block_device.? else null;
     var raw_hash: [cas_chunk_mod.HASH_SIZE]u8 = undefined;
@@ -462,6 +470,9 @@ fn initFallbackCas(allocator: std.mem.Allocator, dev: ?*block_mod.BlockDevice) v
 
 fn initStorageEngines(allocator: std.mem.Allocator) void {
     const dev = if (global_block_device != null) &global_block_device.? else null;
+    // Publish the boot device to the cap-gated dev_read/dev_write
+    // syscalls backing the Ring-3 storaged daemon.
+    syscall.setBlockDevice(dev);
     if (dev == null) {
         initFallbackCas(allocator, dev);
         return;
@@ -912,6 +923,7 @@ const Ring3Watch = struct {
     logged: bool = false,
     pkg_tried: bool = false,
     p2p_tried: bool = false,
+    sto_tried: bool = false,
 };
 
 fn ring3Supervision(watch: *Ring3Watch) void {
@@ -936,6 +948,11 @@ fn ring3Supervision(watch: *Ring3Watch) void {
         watch.pkg_tried = true;
         serial.writeString("[kernel] pkg bridge self-test: ");
         serial.writeString(if (abi_mod.pkg_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+    }
+    if (!watch.sto_tried and ring3_pilots.storagedReady()) {
+        watch.sto_tried = true;
+        serial.writeString("[kernel] storage bridge self-test: ");
+        serial.writeString(if (abi_mod.storage_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
     }
 }
 

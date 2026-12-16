@@ -463,6 +463,17 @@ fn segmentOverlapsRing3Stack(image: elf_loader.LoadedImage) bool {
 }
 
 pub fn spawnRing3Actor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, false);
+}
+
+/// Serving-daemon variant: the child also receives the genesis
+/// storage_device capability (READ|WRITE, object 5) so its cap-gated
+/// dev_read/dev_write syscalls reach the boot block device.
+pub fn spawnRing3StoragedActor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, true);
+}
+
+fn spawnRing3ActorImpl(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8, grant_storage: bool) !u32 {
     const reg = global_registry orelse return error.NoRegistry;
     const sched = global_sched orelse return error.SchedulerNotReady;
     const image = try elf_loader.parseElf(elf_bytes);
@@ -482,6 +493,15 @@ pub fn spawnRing3Actor(allocator: std.mem.Allocator, name: []const u8, elf_bytes
         .data_addr = 0,
         .data_size = 0,
     });
+    if (grant_storage) {
+        _ = try child.insertCap(.{
+            .cap_type = .storage_device,
+            .rights = cap_mod.Rights.READ | cap_mod.Rights.WRITE,
+            .object_id = 5,
+            .data_addr = 0,
+            .data_size = 0,
+        });
+    }
     const act_ctx = try allocator.create(Ring3ThreadContext);
     errdefer allocator.destroy(act_ctx);
     act_ctx.* = .{ .allocator = allocator, .actor = child, .entry = image.entry, .user_rsp = user_rsp };
