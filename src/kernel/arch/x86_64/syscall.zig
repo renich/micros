@@ -12,6 +12,7 @@ const Rights = cap_mod.Rights;
 const vmm = @import("../../mem/vmm.zig");
 pub const ipc_mod = @import("../../ipc/ring.zig");
 const block_mod = @import("../../drivers/block.zig");
+const net_device_mod = @import("../../boot_info.zig");
 const fiber_mod = @import("../../../macros/fiber.zig");
 const smp = @import("../../sched/smp.zig");
 const gdt = @import("gdt.zig");
@@ -37,6 +38,9 @@ pub const SyscallNumber = enum(u64) {
     dev_read = 18,
     dev_write = 19,
     dev_sectors = 20,
+    net_tx_frame = 21,
+    net_rx_frame = 22,
+    net_mac = 23,
     _,
 };
 
@@ -71,6 +75,13 @@ pub var block_device: ?*block_mod.BlockDevice = null;
 
 pub fn setBlockDevice(dev: ?*block_mod.BlockDevice) void {
     block_device = dev;
+}
+
+pub const NET_FRAME_MAX: usize = 2048;
+pub var net_device: ?*net_device_mod.NetDevice = null;
+
+pub fn setNetDevice(dev: ?*net_device_mod.NetDevice) void {
+    net_device = dev;
 }
 
 pub var frame_info_fn: ?*const fn (usize) ?u64 = null;
@@ -305,6 +316,41 @@ fn handleDevSectors() i64 {
     if (!checkCallerAuthority(.storage_device, Rights.READ)) return -1;
     const dev = block_device orelse return -2;
     return @intCast(dev.total_sectors);
+}
+
+fn handleNetTx(buf_ptr: u64, len: u64) i64 {
+    if (!checkCallerAuthority(.network_device, Rights.WRITE)) return -1;
+    if (len == 0 or len > NET_FRAME_MAX) return -3;
+    const dev = net_device orelse return -2;
+    const n: usize = @intCast(len);
+    if (!devUserRangeOk(buf_ptr, n)) return -3;
+    var bounce: [NET_FRAME_MAX]u8 = undefined;
+    const user_src: []const u8 = @as([*]const u8, @ptrFromInt(buf_ptr))[0..n];
+    @memcpy(bounce[0..n], user_src);
+    dev.sendPacket(bounce[0..n]) catch return -4;
+    return @intCast(n);
+}
+
+fn handleNetRx(buf_ptr: u64, cap: u64) i64 {
+    if (!checkCallerAuthority(.network_device, Rights.READ)) return -1;
+    if (cap == 0 or cap > NET_FRAME_MAX) return -3;
+    const dev = net_device orelse return -2;
+    const buflen: usize = @intCast(cap);
+    if (!devUserRangeOk(buf_ptr, buflen)) return -3;
+    var bounce: [NET_FRAME_MAX]u8 = undefined;
+    const n = dev.pollReceive(bounce[0..buflen]) orelse return 0;
+    const user_dst: []u8 = @as([*]u8, @ptrFromInt(buf_ptr))[0..n];
+    @memcpy(user_dst, bounce[0..n]);
+    return @intCast(n);
+}
+
+fn handleNetMac(out_ptr: u64) i64 {
+    if (!checkCallerAuthority(.network_device, Rights.READ)) return -1;
+    const dev = net_device orelse return -2;
+    if (!devUserRangeOk(out_ptr, 6)) return -3;
+    const dst: *[6]u8 = @ptrFromInt(out_ptr);
+    dst.* = dev.mac;
+    return 0;
 }
 
 pub fn initCore(core_id: u32) void {
@@ -577,6 +623,9 @@ pub export fn kernelSyscallDispatch(
         .dev_read => handleDevRead(a1, a2, a3),
         .dev_write => handleDevWrite(a1, a2, a3),
         .dev_sectors => handleDevSectors(),
+        .net_tx_frame => handleNetTx(a1, a2),
+        .net_rx_frame => handleNetRx(a1, a2),
+        .net_mac => handleNetMac(a1),
         .reboot => blk: {
             if (!checkCallerAuthority(.actor_control, Rights.EXECUTE)) {
                 break :blk @as(i64, -1);
@@ -635,6 +684,7 @@ test "dev syscalls fail closed without a registered device" {
         actor_mod.active_registry = null;
         kernel_allocator = null;
         block_device = null;
+        net_device = null;
     }
     const genesis = try registry.spawn(allocator, 0, "genesis", 16, 0);
     defer registry.terminate(allocator, genesis.id) catch {};
@@ -643,6 +693,9 @@ test "dev syscalls fail closed without a registered device" {
     try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_sectors), 0, 0, 0, 0, 0));
     try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_read), 0, @intFromPtr(&buf), 1, 0, 0));
     try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.dev_write), 0, @intFromPtr(&buf), 1, 0, 0));
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.net_tx_frame), @intFromPtr(&buf), 4, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.net_rx_frame), @intFromPtr(&buf), 4, 0, 0, 0));
+    try std.testing.expectEqual(@as(i64, -2), kernelSyscallDispatch(@intFromEnum(SyscallNumber.net_mac), @intFromPtr(&buf), 0, 0, 0, 0));
 }
 
 test "ipc send/recv loopback roundtrip" {

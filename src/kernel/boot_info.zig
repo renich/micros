@@ -51,3 +51,27 @@ pub const BootInfo = extern struct {
     kernel_virtual_base: u64,
     kernel_size_bytes: usize,
 };
+
+/// Network device seam shared by the Ring-0 virtio-net driver
+/// mechanism and the Ring-3 netd daemon policy stack. Part of the
+/// public capability ABI surface (like this module's boot structs):
+/// kernel and userland both import it without crossing the
+/// architectural boundary rules.
+pub const NetDevice = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+    mac: [6]u8 = [_]u8{0} ** 6,
+
+    pub const VTable = struct {
+        sendPacket: *const fn (ctx: *anyopaque, frame: []const u8) anyerror!void,
+        pollReceive: *const fn (ctx: *anyopaque, buf: []u8) ?usize,
+    };
+
+    pub fn sendPacket(self: *NetDevice, frame: []const u8) !void {
+        return self.vtable.sendPacket(self.ptr, frame);
+    }
+
+    pub fn pollReceive(self: *NetDevice, buf: []u8) ?usize {
+        return self.vtable.pollReceive(self.ptr, buf);
+    }
+};

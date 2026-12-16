@@ -6,11 +6,10 @@
 
 const std = @import("std");
 const cap_mod = @import("../../kernel/cap/capability.zig");
-const virtio_net_mod = @import("../../kernel/drivers/virtio_net.zig");
+const device_mod = @import("../../kernel/boot_info.zig");
 const net_stack_mod = @import("../../kernel/net/stack.zig");
 const ring_mod = @import("../../kernel/ipc/ring.zig");
 const SpscRingBuffer = ring_mod.SpscRingBuffer;
-const io = @import("../../kernel/arch/x86_64/io.zig");
 
 pub const DaemonState = enum(u8) {
     uninitialized = 0,
@@ -32,11 +31,14 @@ pub const NetIpcCommand = enum(u8) {
     status = 8,
 };
 
+fn noopYield() void {}
+
 pub const NetDaemon = struct {
     allocator: std.mem.Allocator,
     net_cap: cap_mod.Capability,
     irq_cap: cap_mod.Capability,
-    virtio_dev: ?*virtio_net_mod.VirtioNetDevice,
+    device: ?*device_mod.NetDevice,
+    yield_fn: *const fn () void = noopYield,
     stack: ?*net_stack_mod.NetworkStack,
     client_rx_ring: ?*SpscRingBuffer,
     client_tx_ring: ?*SpscRingBuffer,
@@ -46,14 +48,14 @@ pub const NetDaemon = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        virtio_dev: ?*virtio_net_mod.VirtioNetDevice,
+        device: ?*device_mod.NetDevice,
         net_cap: cap_mod.Capability,
         irq_cap: cap_mod.Capability,
     ) NetDaemon {
         var maybe_stack: ?*net_stack_mod.NetworkStack = null;
         var initial_state = DaemonState.offline;
 
-        if (virtio_dev) |dev| {
+        if (device) |dev| {
             if (allocator.create(net_stack_mod.NetworkStack)) |st| {
                 st.* = .{ .device = dev };
                 maybe_stack = st;
@@ -67,7 +69,7 @@ pub const NetDaemon = struct {
             .allocator = allocator,
             .net_cap = net_cap,
             .irq_cap = irq_cap,
-            .virtio_dev = virtio_dev,
+            .device = device,
             .stack = maybe_stack,
             .client_rx_ring = null,
             .client_tx_ring = null,
@@ -75,6 +77,10 @@ pub const NetDaemon = struct {
             .rx_packet_count = 0,
             .tx_packet_count = 0,
         };
+    }
+
+    pub fn setYieldFn(self: *NetDaemon, yield_fn: *const fn () void) void {
+        self.yield_fn = yield_fn;
     }
 
     pub fn deinit(self: *NetDaemon) void {
@@ -113,7 +119,7 @@ pub const NetDaemon = struct {
             var iter: usize = 0;
             while (!self.stack.?.dhcp_config.bound and iter < 100_000) : (iter += 1) {
                 _ = self.stack.?.poll();
-                io.ioWait();
+                if ((iter & 63) == 0) self.yield_fn();
             }
         }
 

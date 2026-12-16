@@ -7,6 +7,9 @@ const io = @import("../arch/x86_64/io.zig");
 const pci = @import("pci.zig");
 const pmm = @import("../mem/pmm.zig");
 const virtio = @import("virtio.zig");
+const device_mod = @import("../boot_info.zig");
+
+pub const NetDevice = device_mod.NetDevice;
 
 pub const QUEUE_SIZE: u16 = 256;
 pub const RX_BUFFER_LEN: usize = 2048;
@@ -208,7 +211,33 @@ pub const VirtioNetDevice = struct {
 
         return payload_len;
     }
+
+    /// Adapter presenting this driver through the net/device.zig
+    /// seam consumed by NetworkStack (kernel tests) and published to
+    /// the net_tx_frame/net_rx_frame syscalls for the Ring-3 daemon.
+    pub fn netDevice(self: *VirtioNetDevice) NetDevice {
+        return .{
+            .ptr = self,
+            .vtable = &net_device_vtable,
+            .mac = self.mac,
+        };
+    }
 };
+
+const net_device_vtable = NetDevice.VTable{
+    .sendPacket = netSendPacket,
+    .pollReceive = netPollReceive,
+};
+
+fn netSendPacket(ctx: *anyopaque, frame: []const u8) anyerror!void {
+    const dev: *VirtioNetDevice = @ptrCast(@alignCast(ctx));
+    return dev.sendPacket(frame);
+}
+
+fn netPollReceive(ctx: *anyopaque, buf: []u8) ?usize {
+    const dev: *VirtioNetDevice = @ptrCast(@alignCast(ctx));
+    return dev.pollReceive(buf);
+}
 
 fn readMac(io_port: u16) [6]u8 {
     var mac: [6]u8 = undefined;

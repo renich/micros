@@ -85,9 +85,15 @@ typed ABI. Each daemon holds explicit device or endpoint tokens.
   pre-spawn boot fallback mechanism. Bulk payloads cap at 4096 bytes.
   The kernel-resident halves under ``src/kernel/storage/`` and the block
   drivers move with it in later strikes.
-* **netd** (6,240 LOC, order M42.3): TCP/IP, TLS, DNS, DHCP, and
-  HTTP via ``net_abi.zig``. Holds network device and IRQ tokens.
-  The kernel-resident halves under ``src/kernel/net/`` move with it.
+* **netd** (6,240 LOC, order M42.3, excised): TCP/IP, TLS, DNS, DHCP, and
+  HTTP via ``net_abi.zig`` fail-closed bulk bridge. The Ring-3 daemon
+  owns the NetworkStack over a NetDevice vtable seam (published in
+  ``boot_info.zig``) backed by cap-gated ``net_tx_frame`` /
+  ``net_rx_frame`` / ``net_mac`` syscalls (network_device token,
+  2048-byte frames); the virtio-net driver mechanism stays in Ring 0.
+  UDP beacons are forwarded by the daemon as genesis bulk frames to
+  the p2pd bridge. The kernel-resident halves under ``src/kernel/net/``
+  move with it in later strikes.
 * **aid** (3,054 LOC, order M42.4): tool parser, dispatcher, and
   LLM clients via ``ai_abi.zig``. Holds only an attenuated socket
   over IPC. Provider endpoints, keys, and TLS policy live here,

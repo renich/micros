@@ -27,6 +27,7 @@ var gopd_id: ?u32 = null;
 var pkgd_ready: bool = false;
 var p2pd_ready: bool = false;
 var storaged_ready: bool = false;
+var netd_ready: bool = false;
 var bulk_done: bool = false;
 var bulk_rx = bulk.Reassembler{};
 var bulk_buf: [512]u8 = undefined;
@@ -82,6 +83,29 @@ pub fn storagedReady() bool {
     return storaged_ready;
 }
 
+pub fn netdReady() bool {
+    return netd_ready;
+}
+
+/// Hook for complete bulk messages arriving at the genesis inbox
+/// (e.g. netd UDP beacon forwards). Set once by kernel main.
+pub var bulk_hook: ?*const fn (payload: []const u8) void = null;
+
+pub fn setBulkHook(hook: ?*const fn (payload: []const u8) void) void {
+    bulk_hook = hook;
+}
+
+fn netdDone() bool {
+    // netd is a long-lived serving daemon after its pilot proof:
+    // done means it reported readiness and is still registered alive.
+    if (!netd_ready) return false;
+    const aid = netd_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
+}
+
 fn storagedDone() bool {
     // storaged is a long-lived serving daemon after its pilot proof:
     // done means it reported readiness and is still registered alive.
@@ -94,12 +118,29 @@ fn storagedDone() bool {
 }
 
 pub fn allDone() bool {
-    return pkgdDone() and p2pdDone() and storagedDone() and
-        actorDone(netd_id) and actorDone(aid_id) and actorDone(gopd_id);
+    return pkgdDone() and p2pdDone() and storagedDone() and netdDone() and
+        actorDone(aid_id) and actorDone(gopd_id);
 }
 
 fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
     const pid = actor_lifecycle.spawnRing3Actor(alloc, name, elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
+        serial.writeString(name);
+        serial.writeString(": ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return null;
+    };
+    serial.writeString("[kernel] Ring-3 ");
+    serial.writeString(name);
+    serial.writeString(" actor spawned id=");
+    serial.writeDec(pid);
+    serial.writeString("\n");
+    return pid;
+}
+
+fn spawnNetdPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
+    const pid = actor_lifecycle.spawnRing3NetdActor(alloc, name, elf) catch |err| {
         serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
         serial.writeString(name);
         serial.writeString(": ");
@@ -147,11 +188,21 @@ pub fn spawnAll(alloc: std.mem.Allocator) void {
     storaged_id = spawnStoragedPilot("storaged-ring3", storaged_ring3_elf, alloc);
     if (storaged_id == null) return;
     ipc_ring.storaged_daemon_id = storaged_id;
-    netd_id = spawnPilot("netd-ring3", netd_ring3_elf, alloc);
+    netd_id = spawnNetdPilot("netd-ring3", netd_ring3_elf, alloc);
     if (netd_id == null) return;
+    ipc_ring.netd_daemon_id = netd_id;
     aid_id = spawnPilot("aid-ring3", aid_ring3_elf, alloc);
     if (aid_id == null) return;
     gopd_id = spawnPilot("gopd-ring3", gopd_ring3_elf, alloc);
+}
+
+/// Returns true when the completed bulk frame was consumed by the
+/// registered hook (netd beacon forwards tagged 'B').
+fn handleBulkComplete() bool {
+    if (bulk_rx.total == 0 or bulk_buf[0] != 'B') return false;
+    const hook = bulk_hook orelse return false;
+    hook(bulk_buf[0..bulk_rx.total]);
+    return true;
 }
 
 /// Drain the genesis supervisor inbox (bounded per call for WCET).
@@ -164,6 +215,7 @@ pub fn drainGenesisIpc() void {
         const payload = frame.payload[0..n];
         if (n > 0 and payload[0] == bulk.BULK_KIND) {
             if (bulk_rx.feed(payload, &bulk_buf) == .complete) {
+                if (handleBulkComplete()) continue;
                 bulk_done = true;
                 serial.writeString("[kernel] IPC bulk genesis: ");
                 serial.writeDec(bulk_rx.total);
@@ -176,6 +228,7 @@ pub fn drainGenesisIpc() void {
         if (std.mem.eql(u8, payload, "PKD3IPC!")) pkgd_ready = true;
         if (std.mem.eql(u8, payload, "P2D3IPC!")) p2pd_ready = true;
         if (std.mem.eql(u8, payload, "STO3IPC!")) storaged_ready = true;
+        if (std.mem.eql(u8, payload, "NET3IPC!")) netd_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
         serial.writeString(payload);
         serial.writeString("\n");

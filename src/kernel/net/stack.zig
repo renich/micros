@@ -11,8 +11,7 @@ const udp_mod = @import("udp.zig");
 const dhcp_mod = @import("dhcp.zig");
 const dns_mod = @import("dns.zig");
 const tcp_mod = @import("tcp.zig");
-const virtio_net_mod = @import("../drivers/virtio_net.zig");
-const serial = @import("../serial.zig");
+const device_mod = @import("../boot_info.zig");
 const io = @import("../arch/x86_64/io.zig");
 const apic = @import("../arch/x86_64/apic.zig");
 
@@ -28,7 +27,7 @@ pub const BASE_CHUNK_ITERS: usize = 100_000;
 pub const BASE_DNS_ITERS: usize = 1_500_000;
 
 pub const NetworkStack = struct {
-    device: *virtio_net_mod.VirtioNetDevice,
+    device: *device_mod.NetDevice,
     arp_table: arp_mod.ArpTable = arp_mod.ArpTable{},
     dhcp_config: dhcp_mod.DhcpConfig = dhcp_mod.DhcpConfig{},
     dhcp_xid: u32 = 0x4D494352, // "MICR"
@@ -56,7 +55,7 @@ pub const NetworkStack = struct {
         self.udp_beacon_handler = handler;
     }
 
-    pub fn init(device: *virtio_net_mod.VirtioNetDevice) NetworkStack {
+    pub fn init(device: *device_mod.NetDevice) NetworkStack {
         var nonce = io.getEntropy64(0x5359_4E5F_4D49_4352);
         if (nonce == 0) nonce = 0x5359_4E5F_4D49_4352;
         return NetworkStack{
@@ -285,20 +284,6 @@ pub const NetworkStack = struct {
                 self.arp_table.insert(self.dhcp_config.gateway, mac);
                 self.arp_table.insert(self.dhcp_config.dns_server, mac);
             }
-            serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mdhcp\x1b[90m: \x1b[97mBound to IP \x1b[0m");
-            self.printIp(self.dhcp_config.ip);
-            serial.writeString("\x1b[90m · \x1b[97mgateway \x1b[0m");
-            self.printIp(self.dhcp_config.gateway);
-            serial.writeString("\x1b[90m · \x1b[97mdns \x1b[0m");
-            self.printIp(self.dhcp_config.dns_server);
-            serial.writeString("\x1b[0m\n");
-        }
-    }
-
-    pub fn printIp(_: *const NetworkStack, ip: [4]u8) void {
-        for (ip, 0..) |octet, i| {
-            if (i > 0) serial.writeChar('.');
-            printDec(octet);
         }
     }
 
@@ -399,7 +384,6 @@ pub const NetworkStack = struct {
             }
 
             if (self.dns_result) |ip| return ip;
-            serial.writeString("[net] DNS query timeout; retrying...\n");
         }
         return null;
     }
@@ -434,7 +418,6 @@ pub const NetworkStack = struct {
             }
 
             if (client.state == .established) return;
-            serial.writeString("[net] TCP SYN timeout; retransmitting...\n");
         }
 
         return error.TcpConnectTimeout;
@@ -476,7 +459,6 @@ pub const NetworkStack = struct {
             }
 
             if (tcp_mod.isSeqGe(client.unacked_seq, target_seq)) return;
-            serial.writeString("[net] TCP ACK timeout; retransmitting segment...\n");
         }
 
         client.seq = start_seq;
@@ -725,22 +707,25 @@ pub const NetworkStack = struct {
     }
 };
 
-fn printDec(val: u8) void {
-    if (val >= 100) {
-        serial.writeChar('0' + (val / 100));
-        serial.writeChar('0' + ((val / 10) % 10));
-        serial.writeChar('0' + (val % 10));
-    } else if (val >= 10) {
-        serial.writeChar('0' + (val / 10));
-        serial.writeChar('0' + (val % 10));
-    } else {
-        serial.writeChar('0' + val);
-    }
+fn testDummySend(_: *anyopaque, _: []const u8) anyerror!void {
+    return error.DeviceNotInitialized;
+}
+
+fn testDummyPoll(_: *anyopaque, _: []u8) ?usize {
+    return null;
+}
+
+const test_dummy_vtable = device_mod.NetDevice.VTable{
+    .sendPacket = testDummySend,
+    .pollReceive = testDummyPoll,
+};
+
+fn testDummyDevice() device_mod.NetDevice {
+    return .{ .ptr = undefined, .vtable = &test_dummy_vtable };
 }
 
 test "retransmitServerConn handles closing state and retries exhaustion" {
-    var dummy_dev: virtio_net_mod.VirtioNetDevice = undefined;
-    dummy_dev.initialized = false;
+    var dummy_dev = testDummyDevice();
     var stack = NetworkStack.init(&dummy_dev);
 
     const remote_ip = [_]u8{ 10, 0, 2, 2 };
@@ -769,8 +754,7 @@ test "retransmitServerConn handles closing state and retries exhaustion" {
 }
 
 test "processClientTcp and handleServerConnSegment emit duplicate ACKs on out-of-order segments" {
-    var dummy_dev: virtio_net_mod.VirtioNetDevice = undefined;
-    dummy_dev.initialized = false;
+    var dummy_dev = testDummyDevice();
     var stack = NetworkStack.init(&dummy_dev);
 
     const local_ip = [_]u8{ 10, 0, 2, 15 };
@@ -804,8 +788,7 @@ test "processClientTcp and handleServerConnSegment emit duplicate ACKs on out-of
 }
 
 test "processIpv4 drops malformed packet where total_len < header_len without panicking" {
-    var dummy_dev: virtio_net_mod.VirtioNetDevice = undefined;
-    dummy_dev.initialized = false;
+    var dummy_dev = testDummyDevice();
     var stack = NetworkStack.init(&dummy_dev);
     stack.dhcp_config.bound = true;
     stack.dhcp_config.ip = [_]u8{ 10, 0, 2, 15 };
@@ -823,8 +806,7 @@ test "processIpv4 drops malformed packet where total_len < header_len without pa
 }
 
 test "sendChunkWithRetry restores client seq on error" {
-    var dummy_dev: virtio_net_mod.VirtioNetDevice = undefined;
-    dummy_dev.initialized = false;
+    var dummy_dev = testDummyDevice();
     var stack = NetworkStack.init(&dummy_dev);
     stack.dhcp_config.bound = true;
     stack.dhcp_config.ip = [_]u8{ 10, 0, 2, 15 };
@@ -850,8 +832,7 @@ fn testBeaconCallback(_: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void {
 }
 
 test "processUdp dispatches port 8123 packets to registered udp_beacon_handler" {
-    var dummy_dev: virtio_net_mod.VirtioNetDevice = undefined;
-    dummy_dev.initialized = false;
+    var dummy_dev = testDummyDevice();
     var stack = NetworkStack.init(&dummy_dev);
     stack.dhcp_config.bound = true;
     stack.dhcp_config.ip = [_]u8{ 192, 168, 100, 1 };

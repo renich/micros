@@ -169,9 +169,9 @@ pub fn build(b: *std.Build) void {
     storaged_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(storaged_ring3_exe);
 
-    // Ring-3 netd pilot (same link discipline; pure packet modules).
+    // Root at src/ so relative imports span kernel/ and userland/ trees.
     const netd_ring3_mod = b.createModule(.{
-        .root_source_file = b.path("src/userland/netd/ring3_main.zig"),
+        .root_source_file = b.path("src/ring3_netd_main.zig"),
         .target = ring3_target,
         .optimize = .ReleaseSmall,
         .pic = true,
@@ -183,15 +183,6 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
     netd_ring3_mod.addImport("libmicros", libmicros_mod_netd);
-    inline for ([_][]const u8{ "arp", "ipv4", "udp" }) |name| {
-        const pkt_mod = b.createModule(.{
-            .root_source_file = b.path(b.fmt("src/kernel/net/{s}.zig", .{name})),
-            .target = ring3_target,
-            .optimize = .ReleaseSmall,
-            .pic = true,
-        });
-        netd_ring3_mod.addImport(name, pkt_mod);
-    }
     netd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
     netd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     const netd_ring3_exe = b.addExecutable(.{

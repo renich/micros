@@ -69,6 +69,7 @@ var global_registry: actor_mod.ActorRegistry = actor_mod.ActorRegistry.init();
 var global_supervisor: ?supervisor_mod.Supervisor = null;
 var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
+var global_net_device: ?virtio_net_mod.NetDevice = null;
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
 var global_sched: ?*fiber_mod.Scheduler = null;
 var global_kernel_allocator: std.mem.Allocator = undefined;
@@ -232,6 +233,11 @@ fn dmaPinBridge(virt_addr: usize, len_bytes: usize) ?u64 {
 
 fn initNetDaemon(allocator: std.mem.Allocator) void {
     const virt_ptr = if (global_virtio_net != null) &global_virtio_net.? else null;
+    // Publish virtio-net to the cap-gated frame syscalls (Ring-3 netd).
+    if (virt_ptr) |v| {
+        global_net_device = v.netDevice();
+        syscall.setNetDevice(&global_net_device.?);
+    }
     abi_mod.net_abi.initDaemon(allocator, virt_ptr);
     switch (abi_mod.net_abi.startDhcp()) {
         .bound => serial.writeStatusOk("dhcp", "Network IPv4 lease acquired via VirtIO-Net"),
@@ -259,10 +265,10 @@ fn initAiDaemon(allocator: std.mem.Allocator) void {
     }
 }
 
-fn p2pBeaconBridge(ctx: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void {
-    _ = ctx;
-    const current_ticks = io.rdtsc() / 2_000_000;
-    const outcome = abi_mod.p2p_abi.handleUdpBeacon(src_ip, payload, current_ticks);
+fn forwardNetBeaconBulk(payload: []const u8) void {
+    if (payload.len < 5 or payload[0] != 'B') return;
+    const src_ip: [4]u8 = payload[1..5].*;
+    const outcome = abi_mod.p2p_abi.handleUdpBeacon(src_ip, payload[5..], io.rdtsc() / 2_000_000);
     if (outcome == .new_peer) {
         serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mp2pd\x1b[90m: \x1b[97mPeer node discovered at \x1b[0m");
         printIpv4(src_ip);
@@ -272,9 +278,10 @@ fn p2pBeaconBridge(ctx: ?*anyopaque, src_ip: [4]u8, payload: []const u8) void {
 
 fn initP2pDaemon(allocator: std.mem.Allocator) void {
     _ = allocator;
-    // Daemon excised to Ring 3 (ring3_pilots); the kernel only forwards
-    // UDP beacons to it and formats its beacon bytes for broadcast.
-    abi_mod.net_abi.setUdpBeaconHandler(p2pBeaconBridge);
+    // Daemon excised to Ring 3 (ring3_pilots); the Ring-3 netd daemon
+    // forwards received UDP beacons as genesis bulk frames and the
+    // kernel hands them to the p2pd bridge.
+    ring3_pilots.setBulkHook(forwardNetBeaconBulk);
     serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Ring-3, Noise/mTLS :8123)");
 }
 
@@ -924,6 +931,7 @@ const Ring3Watch = struct {
     pkg_tried: bool = false,
     p2p_tried: bool = false,
     sto_tried: bool = false,
+    net_tried: bool = false,
 };
 
 fn ring3Supervision(watch: *Ring3Watch) void {
@@ -953,6 +961,11 @@ fn ring3Supervision(watch: *Ring3Watch) void {
         watch.sto_tried = true;
         serial.writeString("[kernel] storage bridge self-test: ");
         serial.writeString(if (abi_mod.storage_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+    }
+    if (!watch.net_tried and ring3_pilots.netdReady()) {
+        watch.net_tried = true;
+        serial.writeString("[kernel] net bridge self-test: ");
+        serial.writeString(if (abi_mod.net_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
     }
 }
 

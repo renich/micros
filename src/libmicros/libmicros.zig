@@ -22,6 +22,9 @@ pub const SyscallNumber = enum(u64) {
     dev_read = 18,
     dev_write = 19,
     dev_sectors = 20,
+    net_tx_frame = 21,
+    net_rx_frame = 22,
+    net_mac = 23,
     _,
 };
 
@@ -125,6 +128,23 @@ pub fn devWrite(lba: u64, buf: []const u8) i64 {
 
 pub fn devSectors() i64 {
     return raw(.dev_sectors, 0, 0, 0, 0, 0);
+}
+
+/// Send one Ethernet frame through the cap-gated network device.
+/// Returns the frame length sent, or a negative sentinel.
+pub fn netTx(buf: []const u8) i64 {
+    return raw(.net_tx_frame, @intFromPtr(buf.ptr), @intCast(buf.len), 0, 0, 0);
+}
+
+/// Poll one received Ethernet frame. Returns its length, 0 when no
+/// frame is queued, or a negative sentinel.
+pub fn netRx(buf: []u8) i64 {
+    return raw(.net_rx_frame, @intFromPtr(buf.ptr), @intCast(buf.len), 0, 0, 0);
+}
+
+/// Fetch the network device MAC address. Returns 0 on success.
+pub fn netMac(out: *[6]u8) i64 {
+    return raw(.net_mac, @intFromPtr(out), 0, 0, 0, 0);
 }
 
 pub fn frameInfo(frame_idx: u64) i64 {
