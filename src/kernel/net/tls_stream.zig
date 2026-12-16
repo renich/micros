@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const stack_mod = @import("stack.zig");
-const serial = @import("../serial.zig");
 const io = @import("../arch/x86_64/io.zig");
 const fiber_mod = @import("../../macros/fiber.zig");
 
@@ -31,8 +30,89 @@ const reader_vtable: std.Io.Reader.VTable = .{
     .stream = streamFn,
 };
 
+/// Byte-stream transport beneath the TLS adapter. The kernel stack
+/// transport wraps NetworkStack client calls; the Ring-3 aid daemon
+/// backs the same vtable with netd bulk-RPC client connections.
+pub const Transport = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        sendAll: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
+        recvSome: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
+        pending: *const fn (ctx: *anyopaque) usize,
+        pollOnce: *const fn (ctx: *anyopaque) void,
+        waitYield: *const fn (ctx: *anyopaque) void,
+        isEof: *const fn (ctx: *anyopaque) bool,
+        close: *const fn (ctx: *anyopaque) void,
+    };
+
+    pub fn sendAll(self: *Transport, data: []const u8) !void {
+        return self.vtable.sendAll(self.ptr, data);
+    }
+
+    pub fn recvSome(self: *Transport, buf: []u8) !usize {
+        return self.vtable.recvSome(self.ptr, buf);
+    }
+
+    pub fn pending(self: *Transport) usize {
+        return self.vtable.pending(self.ptr);
+    }
+
+    pub fn pollOnce(self: *Transport) void {
+        self.vtable.pollOnce(self.ptr);
+    }
+
+    pub fn waitYield(self: *Transport) void {
+        self.vtable.waitYield(self.ptr);
+    }
+
+    pub fn isEof(self: *Transport) bool {
+        return self.vtable.isEof(self.ptr);
+    }
+
+    pub fn close(self: *Transport) void {
+        self.vtable.close(self.ptr);
+    }
+};
+
+/// Stream surface consumed by AiDaemon: connect (DHCP ensure, DNS,
+/// TCP connect, TLS handshake) plus encrypted write/read.
+pub const StreamIface = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        connect: *const fn (ctx: *anyopaque, endpoint: []const u8, port: u16) anyerror!void,
+        isConnected: *const fn (ctx: *anyopaque) bool,
+        writeAll: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
+        readSlice: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
+        close: *const fn (ctx: *anyopaque) void,
+    };
+
+    pub fn connect(self: *StreamIface, endpoint: []const u8, port: u16) !void {
+        return self.vtable.connect(self.ptr, endpoint, port);
+    }
+
+    pub fn isConnected(self: *StreamIface) bool {
+        return self.vtable.isConnected(self.ptr);
+    }
+
+    pub fn writeAll(self: *StreamIface, data: []const u8) !void {
+        return self.vtable.writeAll(self.ptr, data);
+    }
+
+    pub fn readSlice(self: *StreamIface, buf: []u8) !usize {
+        return self.vtable.readSlice(self.ptr, buf);
+    }
+
+    pub fn close(self: *StreamIface) void {
+        self.vtable.close(self.ptr);
+    }
+};
+
 pub const TcpStreamAdapter = struct {
-    stack: *stack_mod.NetworkStack,
+    transport: Transport = undefined,
     reader_buf: [BUFFER_SIZE_READER]u8 = undefined,
     writer_buf: [BUFFER_SIZE_WRITER]u8 = undefined,
     tls_read_buf: [BUFFER_SIZE_TLS_READ]u8 = undefined,
@@ -44,7 +124,11 @@ pub const TcpStreamAdapter = struct {
     connected: bool = false,
 
     pub fn init(self: *TcpStreamAdapter, stack: *stack_mod.NetworkStack) void {
-        self.stack = stack;
+        self.initTransport(stackTransport(stack));
+    }
+
+    pub fn initTransport(self: *TcpStreamAdapter, transport: Transport) void {
+        self.transport = transport;
         self.tls_client = null;
         self.connected = false;
         self.reader_interface = .{
@@ -77,13 +161,6 @@ pub const TcpStreamAdapter = struct {
             .nanoseconds = DEFAULT_TIMESTAMP_SEC * std.time.ns_per_s,
         };
 
-        var status_buf: [128]u8 = undefined;
-        if (std.fmt.bufPrint(&status_buf, "TLS 1.3 SPKI pinning active for {s}", .{hostname})) |msg| {
-            serial.writeStatusOk("tls ", msg);
-        } else |_| {
-            serial.writeStatusOk("tls ", "TLS 1.3 SPKI pinning active");
-        }
-
         self.tls_client = TlsClientType.init(
             &self.reader_interface,
             &self.writer_interface,
@@ -98,11 +175,6 @@ pub const TcpStreamAdapter = struct {
                 .allow_truncation_attacks = true,
             },
         ) catch |err| {
-            if (err == error.CertificatePinMismatch) {
-                serial.writeString("[FATAL] tls: SPKI PIN MISMATCH for ");
-                serial.writeString(hostname);
-                serial.writeString("! Connection aborted.\n");
-            }
             return err;
         };
         self.connected = true;
@@ -123,49 +195,155 @@ pub const TcpStreamAdapter = struct {
     pub fn close(self: *TcpStreamAdapter) void {
         self.connected = false;
         self.tls_client = null;
-        self.stack.closeTcp() catch {};
+        self.transport.close();
     }
+};
+
+fn stackSendAll(ctx: *anyopaque, data: []const u8) anyerror!void {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    return stack.sendTcpData(data);
+}
+
+fn stackRecvSome(ctx: *anyopaque, buf: []u8) anyerror!usize {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    return stack.readTcpData(buf);
+}
+
+fn stackPending(ctx: *anyopaque) usize {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    return stack.tcp_rx_len;
+}
+
+fn stackPollOnce(ctx: *anyopaque) void {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    _ = stack.poll();
+}
+
+fn stackWaitYield(_: *anyopaque) void {
+    io.ioWait();
+    fiber_mod.yield();
+}
+
+fn stackIsEof(ctx: *anyopaque) bool {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    if (stack.tcp_rx_len > 0) return false;
+    const client = stack.tcp_client orelse return false;
+    return client.state == .closed or client.state == .time_wait;
+}
+
+fn stackClose(ctx: *anyopaque) void {
+    const stack: *stack_mod.NetworkStack = @ptrCast(@alignCast(ctx));
+    stack.closeTcp() catch {};
+}
+
+const stack_transport_vtable = Transport.VTable{
+    .sendAll = stackSendAll,
+    .recvSome = stackRecvSome,
+    .pending = stackPending,
+    .pollOnce = stackPollOnce,
+    .waitYield = stackWaitYield,
+    .isEof = stackIsEof,
+    .close = stackClose,
+};
+
+pub fn stackTransport(stack: *stack_mod.NetworkStack) Transport {
+    return .{ .ptr = stack, .vtable = &stack_transport_vtable };
+}
+
+/// Kernel-side StreamIface implementation over a NetworkStack.
+/// Retained for host tests; the Ring-3 aid daemon uses its own
+/// bridge-backed stream instead.
+pub const StackStream = struct {
+    adapter: TcpStreamAdapter = undefined,
+    stack: *stack_mod.NetworkStack,
+
+    pub fn init(self: *StackStream, stack: *stack_mod.NetworkStack) void {
+        self.stack = stack;
+        self.adapter.init(stack);
+    }
+
+    pub fn iface(self: *StackStream) StreamIface {
+        return .{ .ptr = self, .vtable = &stack_stream_vtable };
+    }
+
+    fn connectImpl(ctx: *anyopaque, endpoint: []const u8, port: u16) anyerror!void {
+        const self: *StackStream = @ptrCast(@alignCast(ctx));
+        if (!self.stack.dhcp_config.bound) {
+            var attempt: usize = 0;
+            while (!self.stack.dhcp_config.bound and attempt < 5) : (attempt += 1) {
+                self.stack.startDhcp() catch continue;
+                var iter: usize = 0;
+                while (!self.stack.dhcp_config.bound and iter < 100_000) : (iter += 1) {
+                    _ = self.stack.poll();
+                    io.ioWait();
+                }
+            }
+        }
+        const ip = try self.stack.resolveDns(endpoint);
+        try self.stack.connectTcp(ip, port);
+        try self.adapter.handshake(endpoint);
+    }
+
+    fn isConnectedImpl(ctx: *anyopaque) bool {
+        const self: *StackStream = @ptrCast(@alignCast(ctx));
+        return self.adapter.connected;
+    }
+
+    fn writeAllImpl(ctx: *anyopaque, data: []const u8) anyerror!void {
+        const self: *StackStream = @ptrCast(@alignCast(ctx));
+        return self.adapter.writeAll(data);
+    }
+
+    fn readSliceImpl(ctx: *anyopaque, buf: []u8) anyerror!usize {
+        const self: *StackStream = @ptrCast(@alignCast(ctx));
+        return self.adapter.readSlice(buf);
+    }
+
+    fn closeImpl(ctx: *anyopaque) void {
+        const self: *StackStream = @ptrCast(@alignCast(ctx));
+        self.adapter.close();
+    }
+};
+
+const stack_stream_vtable = StreamIface.VTable{
+    .connect = StackStream.connectImpl,
+    .isConnected = StackStream.isConnectedImpl,
+    .writeAll = StackStream.writeAllImpl,
+    .readSlice = StackStream.readSliceImpl,
+    .close = StackStream.closeImpl,
 };
 
 fn drainFn(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
     const adapter: *TcpStreamAdapter = @alignCast(@fieldParentPtr("writer_interface", w));
     if (w.buffered().len > 0) {
-        adapter.stack.sendTcpData(w.buffered()) catch return error.WriteFailed;
+        adapter.transport.sendAll(w.buffered()) catch return error.WriteFailed;
         w.end = 0;
     }
     var n: usize = 0;
     if (data.len > 0) {
         for (data[0 .. data.len - 1]) |slice| {
-            adapter.stack.sendTcpData(slice) catch return error.WriteFailed;
+            adapter.transport.sendAll(slice) catch return error.WriteFailed;
             n += slice.len;
         }
         for (0..splat) |_| {
-            adapter.stack.sendTcpData(data[data.len - 1]) catch return error.WriteFailed;
+            adapter.transport.sendAll(data[data.len - 1]) catch return error.WriteFailed;
         }
         n += splat * data[data.len - 1].len;
     }
     return n;
 }
 
-fn isTcpEof(adapter: *const TcpStreamAdapter) bool {
-    if (adapter.stack.tcp_rx_len > 0) return false;
-    const client = adapter.stack.tcp_client orelse return false;
-    return client.state == .closed or client.state == .time_wait;
-}
-
 fn waitForRx(adapter: *TcpStreamAdapter) std.Io.Reader.StreamError!void {
     var iters: usize = 0;
-    while (adapter.stack.tcp_rx_len == 0 and iters < DRAIN_TIMEOUT_ITERS) : (iters += 1) {
-        _ = adapter.stack.poll();
-        io.ioWait();
-        if ((iters & 0x3F) == 0) fiber_mod.yield();
-        if (isTcpEof(adapter)) break;
+    while (adapter.transport.pending() == 0 and iters < DRAIN_TIMEOUT_ITERS) : (iters += 1) {
+        adapter.transport.pollOnce();
+        adapter.transport.waitYield();
+        if (adapter.transport.isEof()) break;
     }
-    if (adapter.stack.tcp_rx_len == 0) {
-        if (isTcpEof(adapter)) {
+    if (adapter.transport.pending() == 0) {
+        if (adapter.transport.isEof()) {
             return error.EndOfStream;
         }
-        serial.writeString("[tls] streamFn: TIMEOUT waiting for RX!\n");
         return error.ReadFailed;
     }
 }
@@ -178,7 +356,7 @@ fn streamFn(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Re
     try waitForRx(adapter);
 
     const dest = limit.slice(w.writableSliceGreedy(1) catch return error.WriteFailed);
-    const read_len = adapter.stack.readTcpData(dest);
+    const read_len = adapter.transport.recvSome(dest) catch return error.ReadFailed;
     if (read_len == 0) return error.EndOfStream;
     w.advance(read_len);
     return read_len;

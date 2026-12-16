@@ -13,8 +13,8 @@ const actor_mod = @import("../actor.zig");
 const serial = @import("../serial.zig");
 const aid_mod = @import("../../userland/aid/aid.zig");
 const ring_mod = @import("../ipc/ring.zig");
-const tls_stream_mod = @import("../net/tls_stream.zig");
-const net_abi_mod = @import("../net/net_abi.zig");
+const bulk_mod = @import("../../libmicros/bulk.zig");
+const fiber_mod = @import("../../macros/fiber.zig");
 
 pub const AiContext = struct {
     ai_inference_fn: ?*const fn (prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize = null,
@@ -30,71 +30,112 @@ pub const AiContext = struct {
     check_auth_fn: ?*const fn (cap_type: cap_mod.CapType, rights: u16) bool = null,
 };
 
-var owned_daemon: ?aid_mod.AiDaemon = null;
-var owned_tls_adapter: tls_stream_mod.TcpStreamAdapter = undefined;
-/// Stack the TLS adapter is currently bound to. Adapter init resets any
-/// in-flight TLS session, so refresh must rebind only on stack change.
-var bound_stack: @TypeOf(net_abi_mod.getStack()) = null;
-var owned_req_ring = ring_mod.SpscRingBuffer.init();
-var owned_resp_ring = ring_mod.SpscRingBuffer.init();
+// Excised daemon boundary: the LLM provider clients, TLS transport,
+// and prompt dispatch now live in the Ring-3 aid daemon
+// (src/ring3_aid_main.zig), configured at spawn from the kernel
+// build config. dispatchPrompt is a fail-closed bulk bridge (kind 1
+// prompt -> text); tool-call parsing/dispatch below stays kernel-side
+// mechanism because it invokes substrate spawn/CAS/grant services.
+pub var pending_cfg: ?ai_mod.provider.ProviderConfig = null;
 
 pub fn initDaemon(allocator: std.mem.Allocator, cfg: ai_mod.provider.ProviderConfig) void {
-    if (owned_daemon != null) return;
-    const ipc_cap = cap_mod.Capability{
-        .cap_type = .ipc_ring,
-        .rights = cap_mod.Rights.ALL,
-        .object_id = 1,
-        .data_addr = @intFromPtr(&owned_req_ring),
-        .data_size = @sizeOf(ring_mod.SpscRingBuffer),
-    };
-    owned_daemon = aid_mod.AiDaemon.init(allocator, cfg, net_abi_mod.getOwnedDaemon(), ipc_cap);
-    const daemon = &(owned_daemon orelse return);
-    daemon.setRings(&owned_req_ring, &owned_resp_ring);
-    refreshNetRefs(daemon);
+    _ = allocator;
+    pending_cfg = cfg;
 }
 
 pub fn deinitDaemon() void {
-    owned_daemon = null;
-    bound_stack = null;
+    pending_cfg = null;
 }
 
 pub fn getOwnedDaemon() ?*aid_mod.AiDaemon {
-    if (owned_daemon) |*daemon| return daemon;
     return null;
 }
 
-/// Re-point the daemon at the net stack's current daemon/stack. A
-/// deinit+init cycle on net_abi replaces both; cached pointers from
-/// ai init time would otherwise dangle into freed stack state.
-fn refreshNetRefs(daemon: *aid_mod.AiDaemon) void {
-    daemon.net_daemon = net_abi_mod.getOwnedDaemon();
-    if (net_abi_mod.getStack()) |st| {
-        // Rebind only when the stack identity changed (or first bind).
-        // Unconditional init would wipe tls_client/connected and stream
-        // offsets on every serviceWorker tick mid-handshake.
-        if (daemon.tls_adapter == null or bound_stack != @as(@TypeOf(bound_stack), st)) {
-            owned_tls_adapter.init(st);
-            bound_stack = st;
-        }
-        daemon.tls_adapter = &owned_tls_adapter;
-    } else {
-        daemon.tls_adapter = null;
-        bound_stack = null;
-    }
+pub fn processClientIpc() usize {
+    return 0;
 }
 
-pub fn processClientIpc() usize {
-    var daemon = &(owned_daemon orelse return 0);
-    refreshNetRefs(daemon);
-    return daemon.processClientIpc();
+const BRIDGE_MAX: usize = 4104;
+
+var bridge_req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
+var bridge_reply_rx = bulk_mod.Reassembler{};
+var bridge_req_buf: [BRIDGE_MAX]u8 = undefined;
+var bridge_reply_buf: [BRIDGE_MAX]u8 = undefined;
+
+fn bridgeBulkSend(dest: u32, msg_id: u16, payload: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const end = @min(offset + bulk_mod.CHUNK_DATA_MAX, payload.len);
+        var frame: [bulk_mod.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk_mod.encodeChunk(
+            &frame,
+            msg_id,
+            @intCast(offset),
+            @intCast(payload.len),
+            payload[offset..end],
+        );
+        if (!ring_mod.sendToActor(dest, frame[0..flen])) return false;
+        offset = end;
+    }
+    return true;
+}
+
+const BridgePoll = union(enum) { pending, failed, complete: usize };
+
+fn bridgePollReply(mailbox: u32, req_id: u16, out: []u8) BridgePoll {
+    var frame: ring_mod.MessageFrame = undefined;
+    if (!ring_mod.recvFromSlot(mailbox, &frame)) return .pending;
+    const n: usize = @min(frame.payload_len, frame.payload.len);
+    const p = frame.payload[0..n];
+    if (n == 0 or p[0] != bulk_mod.BULK_KIND) return .pending;
+    if (bridge_reply_rx.feed(p, &bridge_reply_buf) != .complete) return .pending;
+    const reply = bridge_reply_buf[0..bridge_reply_rx.total];
+    const done_id = bridge_reply_rx.msg_id;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    if (done_id != req_id) return .pending;
+    if (reply.len < 4 or reply[0] != 1 or reply[3] != 0) return .failed;
+    const dn = @min(reply.len - 4, out.len);
+    @memcpy(out[0..dn], reply[4..][0..dn]);
+    return .{ .complete = dn };
+}
+
+/// One prompt roundtrip to the Ring-3 aid daemon (kind 1). Returns
+/// the response length copied into `out`, or null when the daemon
+/// is absent, unresponsive, or the prompt exceeds the bridge cap.
+fn bridgePrompt(prompt: []const u8, out: []u8) ?usize {
+    const dest = ring_mod.aid_daemon_id orelse return null;
+    const mailbox = ring_mod.bridge_actor_id orelse return null;
+    if (prompt.len + 3 > BRIDGE_MAX) return null;
+    const req_id = bridge_req_counter.fetchAdd(1, .monotonic);
+    bridge_req_buf[0] = 1;
+    bridge_req_buf[1] = @truncate(mailbox);
+    bridge_req_buf[2] = @truncate(mailbox >> 8);
+    @memcpy(bridge_req_buf[3..][0..prompt.len], prompt);
+    if (!bridgeBulkSend(dest, req_id, bridge_req_buf[0 .. 3 + prompt.len])) return null;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    var attempts: usize = 0;
+    while (attempts < 4000) : (attempts += 1) {
+        switch (bridgePollReply(mailbox, req_id, out)) {
+            .pending => {},
+            .failed => return null,
+            .complete => |n| return n,
+        }
+        fiber_mod.yield();
+    }
+    return null;
 }
 
 pub fn dispatchPrompt(prompt_ptr: [*]const u8, prompt_len: usize, out_ptr: [*]u8, out_len: usize) callconv(.c) usize {
-    if (owned_daemon) |*daemon| {
-        refreshNetRefs(daemon);
-        return daemon.dispatchPrompt(prompt_ptr[0..prompt_len], out_ptr[0..out_len]);
-    }
-    return ai_mod.mock.generateResponse(prompt_ptr[0..prompt_len], out_ptr[0..out_len]) catch 0;
+    const prompt = prompt_ptr[0..prompt_len];
+    const out = out_ptr[0..out_len];
+    return bridgePrompt(prompt, out) orelse 0;
+}
+
+/// Boot-time transport proof: prompt roundtrip returns mock text.
+pub fn bridgeSelfTest() bool {
+    var out: [256]u8 = undefined;
+    const n = bridgePrompt("status", &out) orelse return false;
+    return n > 0;
 }
 
 var active_ai_ctx: ?*AiContext = null;
@@ -188,11 +229,13 @@ test "ai abi daemon ownership fails closed offline" {
         .thinking_level = "",
     };
     initDaemon(std.testing.allocator, cfg);
-    try std.testing.expect(getOwnedDaemon() != null);
+    try std.testing.expectEqual(@as(?*aid_mod.AiDaemon, null), getOwnedDaemon());
     try std.testing.expectEqual(@as(usize, 0), processClientIpc());
+    try std.testing.expect(pending_cfg != null);
 
     var out_buf: [4096]u8 = undefined;
     const prompt = "hello";
     const written = dispatchPrompt(prompt.ptr, prompt.len, &out_buf, out_buf.len);
-    try std.testing.expect(written > 0);
+    try std.testing.expectEqual(@as(usize, 0), written);
+    try std.testing.expect(!bridgeSelfTest());
 }

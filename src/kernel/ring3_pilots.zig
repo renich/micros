@@ -9,6 +9,7 @@ const actor_lifecycle = @import("actor_lifecycle.zig");
 const actor_mod = @import("actor.zig");
 const syscall = @import("arch/x86_64/syscall.zig");
 const bulk = @import("../libmicros/bulk.zig");
+const provider_mod = @import("ai/provider.zig");
 const ipc_ring = @import("ipc/ring.zig");
 
 const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
@@ -28,6 +29,7 @@ var pkgd_ready: bool = false;
 var p2pd_ready: bool = false;
 var storaged_ready: bool = false;
 var netd_ready: bool = false;
+var aid_ready: bool = false;
 var bulk_done: bool = false;
 var bulk_rx = bulk.Reassembler{};
 var bulk_buf: [512]u8 = undefined;
@@ -87,12 +89,27 @@ pub fn netdReady() bool {
     return netd_ready;
 }
 
+pub fn aidReady() bool {
+    return aid_ready;
+}
+
 /// Hook for complete bulk messages arriving at the genesis inbox
 /// (e.g. netd UDP beacon forwards). Set once by kernel main.
 pub var bulk_hook: ?*const fn (payload: []const u8) void = null;
 
 pub fn setBulkHook(hook: ?*const fn (payload: []const u8) void) void {
     bulk_hook = hook;
+}
+
+fn aidDone() bool {
+    // aid is a long-lived serving daemon after its pilot proof:
+    // done means it reported readiness and is still registered alive.
+    if (!aid_ready) return false;
+    const aid = aid_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
 }
 
 fn netdDone() bool {
@@ -118,8 +135,8 @@ fn storagedDone() bool {
 }
 
 pub fn allDone() bool {
-    return pkgdDone() and p2pdDone() and storagedDone() and netdDone() and
-        actorDone(aid_id) and actorDone(gopd_id);
+    return pkgdDone() and p2pdDone() and storagedDone() and netdDone() and aidDone() and
+        actorDone(gopd_id);
 }
 
 fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
@@ -193,6 +210,7 @@ pub fn spawnAll(alloc: std.mem.Allocator) void {
     ipc_ring.netd_daemon_id = netd_id;
     aid_id = spawnPilot("aid-ring3", aid_ring3_elf, alloc);
     if (aid_id == null) return;
+    ipc_ring.aid_daemon_id = aid_id;
     gopd_id = spawnPilot("gopd-ring3", gopd_ring3_elf, alloc);
 }
 
@@ -203,6 +221,68 @@ fn handleBulkComplete() bool {
     const hook = bulk_hook orelse return false;
     hook(bulk_buf[0..bulk_rx.total]);
     return true;
+}
+
+var aid_cfg_buf: [4104]u8 = undefined;
+
+/// Publish the build-time provider config (plus netd/aid actor ids)
+/// to the freshly spawned aid daemon as one bulk frame. Called by
+/// kernel main right after spawnAll.
+pub fn sendAidConfig(cfg: *const provider_mod.ProviderConfig) void {
+    const aid = aid_id orelse return;
+    const netd = netd_id orelse return;
+    var off: usize = 0;
+    aid_cfg_buf[off] = 'C';
+    off += 1;
+    off = putU32(off, netd);
+    off = putU32(off, aid);
+    off = putU16(off, cfg.port);
+    aid_cfg_buf[off] = if (cfg.use_tls) 1 else 0;
+    off += 1;
+    const ptype_name = @tagName(cfg.provider_type);
+    aid_cfg_buf[off] = @intCast(ptype_name.len);
+    off += 1;
+    @memcpy(aid_cfg_buf[off..][0..ptype_name.len], ptype_name);
+    off += ptype_name.len;
+    off = putField(off, cfg.endpoint);
+    off = putField(off, cfg.model);
+    off = putField(off, cfg.api_key);
+    off = putField(off, cfg.thinking_level);
+    sendBulkFrame(aid, 0xA1D0, aid_cfg_buf[0..off]);
+}
+
+fn putU16(off: usize, v: u16) usize {
+    std.mem.writeInt(u16, aid_cfg_buf[off..][0..2], v, .little);
+    return off + 2;
+}
+
+fn putU32(off: usize, v: u32) usize {
+    std.mem.writeInt(u32, aid_cfg_buf[off..][0..4], v, .little);
+    return off + 4;
+}
+
+fn putField(off: usize, data: []const u8) usize {
+    const n = @min(data.len, 65535);
+    const next = putU16(off, @intCast(n));
+    @memcpy(aid_cfg_buf[next..][0..n], data[0..n]);
+    return next + n;
+}
+
+fn sendBulkFrame(dest: u32, msg_id: u16, payload: []const u8) void {
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const end = @min(offset + bulk.CHUNK_DATA_MAX, payload.len);
+        var frame: [bulk.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk.encodeChunk(
+            &frame,
+            msg_id,
+            @intCast(offset),
+            @intCast(payload.len),
+            payload[offset..end],
+        );
+        if (!ipc_ring.sendToActor(dest, frame[0..flen])) return;
+        offset = end;
+    }
 }
 
 /// Drain the genesis supervisor inbox (bounded per call for WCET).
@@ -229,6 +309,7 @@ pub fn drainGenesisIpc() void {
         if (std.mem.eql(u8, payload, "P2D3IPC!")) p2pd_ready = true;
         if (std.mem.eql(u8, payload, "STO3IPC!")) storaged_ready = true;
         if (std.mem.eql(u8, payload, "NET3IPC!")) netd_ready = true;
+        if (std.mem.eql(u8, payload, "AID3IPC!")) aid_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
         serial.writeString(payload);
         serial.writeString("\n");

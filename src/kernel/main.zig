@@ -70,6 +70,7 @@ var global_supervisor: ?supervisor_mod.Supervisor = null;
 var global_abi_ctx: ?abi_mod.AbiContext = null;
 var global_virtio_net: ?virtio_net_mod.VirtioNetDevice = null;
 var global_net_device: ?virtio_net_mod.NetDevice = null;
+var global_ai_cfg: ?ai_mod.provider.ProviderConfig = null;
 var global_kbd: ps2_kbd_mod.Ps2Keyboard = ps2_kbd_mod.Ps2Keyboard.init();
 var global_sched: ?*fiber_mod.Scheduler = null;
 var global_kernel_allocator: std.mem.Allocator = undefined;
@@ -257,6 +258,7 @@ fn initAiDaemon(allocator: std.mem.Allocator) void {
         .api_key = config.ai_api_key,
         .thinking_level = config.ai_thinking_level,
     };
+    global_ai_cfg = ai_cfg;
     abi_mod.ai_abi.initDaemon(allocator, ai_cfg);
     if (ptype == .mock) {
         serial.writeStatusOk("aid ", "Resident AI daemon active (mock mode)");
@@ -269,18 +271,15 @@ fn forwardNetBeaconBulk(payload: []const u8) void {
     if (payload.len < 5 or payload[0] != 'B') return;
     const src_ip: [4]u8 = payload[1..5].*;
     const outcome = abi_mod.p2p_abi.handleUdpBeacon(src_ip, payload[5..], io.rdtsc() / 2_000_000);
-    if (outcome == .new_peer) {
-        serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mp2pd\x1b[90m: \x1b[97mPeer node discovered at \x1b[0m");
-        printIpv4(src_ip);
-        serial.writeString("\n");
-    }
+    if (outcome != .new_peer) return;
+    serial.writeString("  \x1b[90m[\x1b[92m  ok  \x1b[90m]\x1b[0m \x1b[96mp2pd\x1b[90m: \x1b[97mPeer node discovered at \x1b[0m");
+    printIpv4(src_ip);
+    serial.writeString("\n");
 }
 
 fn initP2pDaemon(allocator: std.mem.Allocator) void {
     _ = allocator;
-    // Daemon excised to Ring 3 (ring3_pilots); the Ring-3 netd daemon
-    // forwards received UDP beacons as genesis bulk frames and the
-    // kernel hands them to the p2pd bridge.
+    // Daemon excised to Ring 3; netd forwards beacons via genesis bulk.
     ring3_pilots.setBulkHook(forwardNetBeaconBulk);
     serial.writeStatusOk("p2pd", "P2P mesh discovery daemon active (Ring-3, Noise/mTLS :8123)");
 }
@@ -923,6 +922,7 @@ fn spawnProofActor() bool {
 fn initRing3Proof() void {
     if (!spawnProofActor()) return;
     ring3_pilots.spawnAll(global_kernel_allocator);
+    if (global_ai_cfg) |*cfg| ring3_pilots.sendAidConfig(cfg);
 }
 
 const Ring3Watch = struct {
@@ -932,6 +932,7 @@ const Ring3Watch = struct {
     p2p_tried: bool = false,
     sto_tried: bool = false,
     net_tried: bool = false,
+    aid_tried: bool = false,
 };
 
 fn ring3Supervision(watch: *Ring3Watch) void {
@@ -947,25 +948,21 @@ fn ring3Supervision(watch: *Ring3Watch) void {
         serial.writeStatusOk("ring3", "ELF actor executed syscalls in Ring 3");
     }
     ring3_pilots.drainGenesisIpc();
-    if (!watch.p2p_tried and ring3_pilots.p2pdReady()) {
-        watch.p2p_tried = true;
-        serial.writeString("[kernel] p2p bridge self-test: ");
-        serial.writeString(if (abi_mod.p2p_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
-    }
-    if (!watch.pkg_tried and ring3_pilots.pkgdReady() and ring3_pilots.bulkDone()) {
-        watch.pkg_tried = true;
-        serial.writeString("[kernel] pkg bridge self-test: ");
-        serial.writeString(if (abi_mod.pkg_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
-    }
-    if (!watch.sto_tried and ring3_pilots.storagedReady()) {
-        watch.sto_tried = true;
-        serial.writeString("[kernel] storage bridge self-test: ");
-        serial.writeString(if (abi_mod.storage_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
-    }
-    if (!watch.net_tried and ring3_pilots.netdReady()) {
-        watch.net_tried = true;
-        serial.writeString("[kernel] net bridge self-test: ");
-        serial.writeString(if (abi_mod.net_abi.bridgeSelfTest()) "ok\n" else "FAILED\n");
+    const Probe = struct { tried: *bool, ready: bool, name: []const u8, run: *const fn () bool };
+    const probes = [_]Probe{
+        .{ .tried = &watch.p2p_tried, .ready = ring3_pilots.p2pdReady(), .name = "p2p", .run = abi_mod.p2p_abi.bridgeSelfTest },
+        .{ .tried = &watch.pkg_tried, .ready = ring3_pilots.pkgdReady() and ring3_pilots.bulkDone(), .name = "pkg", .run = abi_mod.pkg_abi.bridgeSelfTest },
+        .{ .tried = &watch.sto_tried, .ready = ring3_pilots.storagedReady(), .name = "storage", .run = abi_mod.storage_abi.bridgeSelfTest },
+        .{ .tried = &watch.net_tried, .ready = ring3_pilots.netdReady(), .name = "net", .run = abi_mod.net_abi.bridgeSelfTest },
+        .{ .tried = &watch.aid_tried, .ready = ring3_pilots.aidReady(), .name = "ai", .run = abi_mod.ai_abi.bridgeSelfTest },
+    };
+    for (probes) |probe| {
+        if (probe.tried.* or !probe.ready) continue;
+        probe.tried.* = true;
+        serial.writeString("[kernel] ");
+        serial.writeString(probe.name);
+        serial.writeString(" bridge self-test: ");
+        serial.writeString(if (probe.run()) "ok\n" else "FAILED\n");
     }
 }
 

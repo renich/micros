@@ -12,12 +12,10 @@ const ai_client = ai_mod.client;
 const mock_mod = ai_mod.mock;
 const gemini_mod = @import("../../kernel/ai/gemini.zig");
 const openai_mod = @import("../../kernel/ai/openai.zig");
-const netd_mod = @import("../netd/netd.zig");
 const ring_mod = @import("../../kernel/ipc/ring.zig");
 const SpscRingBuffer = ring_mod.SpscRingBuffer;
 const tls_stream_mod = @import("../../kernel/net/tls_stream.zig");
 const http_mod = @import("../../kernel/net/http.zig");
-const serial = @import("../../kernel/serial.zig");
 
 pub const FIXTURE_CALCULATOR_HTTP =
     "HTTP/1.1 200 OK\r\n" ++
@@ -39,33 +37,34 @@ pub const AiDaemonState = enum(u8) {
     faulted = 4,
 };
 
+var online_resp_buf: [65536]u8 = undefined;
+var online_chunk_buf: [65536]u8 = undefined;
+
 pub const AiDaemon = struct {
     allocator: std.mem.Allocator,
     config: ai_provider.ProviderConfig,
     client: ai_client.AiClient,
-    net_daemon: ?*netd_mod.NetDaemon,
     ipc_cap: cap_mod.Capability,
     client_rx_ring: ?*SpscRingBuffer,
     client_tx_ring: ?*SpscRingBuffer,
-    tls_adapter: ?*tls_stream_mod.TcpStreamAdapter,
+    stream: ?*tls_stream_mod.StreamIface,
     state: AiDaemonState,
     request_count: u64,
 
     pub fn init(
         allocator: std.mem.Allocator,
         config: ai_provider.ProviderConfig,
-        net_daemon: ?*netd_mod.NetDaemon,
+        stream: ?*tls_stream_mod.StreamIface,
         ipc_cap: cap_mod.Capability,
     ) AiDaemon {
         return AiDaemon{
             .allocator = allocator,
             .config = config,
             .client = ai_client.AiClient.init(config),
-            .net_daemon = net_daemon,
             .ipc_cap = ipc_cap,
             .client_rx_ring = null,
             .client_tx_ring = null,
-            .tls_adapter = null,
+            .stream = stream,
             .state = .ready,
             .request_count = 0,
         };
@@ -80,11 +79,11 @@ pub const AiDaemon = struct {
         self.client_tx_ring = tx_ring;
     }
 
-    pub fn setTlsAdapter(
+    pub fn setStream(
         self: *AiDaemon,
-        adapter: *tls_stream_mod.TcpStreamAdapter,
+        stream: *tls_stream_mod.StreamIface,
     ) void {
-        self.tls_adapter = adapter;
+        self.stream = stream;
     }
 
     pub fn dispatchPrompt(
@@ -102,49 +101,21 @@ pub const AiDaemon = struct {
             return AiDaemon.extractResponseText(self.config.provider_type, body, out_buf) orelse 0;
         }
 
-        if (self.config.provider_type == .mock or self.net_daemon == null) {
+        if (self.config.provider_type == .mock or self.stream == null) {
             return mock_mod.generateResponse(prompt, out_buf) catch 0;
         }
 
         const online_res = self.dispatchOnline(prompt, out_buf);
         if (online_res > 0) return online_res;
 
-        serial.writeString("[aid] Mock offline fallback: generic synthesis active\n");
         return mock_mod.generateResponse(prompt, out_buf) catch 0;
     }
 
     fn connectEndpoint(self: *AiDaemon) bool {
-        const net_d = self.net_daemon orelse return false;
-        const adapter = self.tls_adapter orelse return false;
-        if (adapter.connected) return true;
-
-        if (net_d.stack != null and !net_d.stack.?.dhcp_config.bound) {
-            _ = net_d.startDhcp() catch false;
-        }
-
-        const ip = net_d.resolveDns(self.config.endpoint) catch |err| {
-            serial.writeString("[aid] DNS failed for ");
-            serial.writeString(self.config.endpoint);
-            serial.writeString(": ");
-            serial.writeString(@errorName(err));
-            serial.writeString("\n");
-            return false;
-        };
-        const connected = net_d.connectTcp(ip, self.config.port) catch |err| {
-            serial.writeString("[aid] TCP connect failed: ");
-            serial.writeString(@errorName(err));
-            serial.writeString("\n");
-            return false;
-        };
-        if (!connected) return false;
-
-        adapter.handshake(self.config.endpoint) catch |err| {
-            serial.writeString("[aid] TLS handshake failed: ");
-            serial.writeString(@errorName(err));
-            serial.writeString("\n");
-            return false;
-        };
-        return true;
+        const stream = self.stream orelse return false;
+        if (stream.isConnected()) return true;
+        stream.connect(self.config.endpoint, self.config.port) catch return false;
+        return stream.isConnected();
     }
 
     fn isResponseComplete(data: []const u8) bool {
@@ -159,17 +130,10 @@ pub const AiDaemon = struct {
         return false;
     }
 
-    fn readFullResponse(adapter: *tls_stream_mod.TcpStreamAdapter, buf: []u8) usize {
+    fn readFullResponse(stream: *tls_stream_mod.StreamIface, buf: []u8) usize {
         var total: usize = 0;
         while (total < buf.len) {
-            const n = adapter.readSlice(buf[total..]) catch |err| {
-                if (err != error.EndOfStream) {
-                    serial.writeString("[aid] readSlice: ");
-                    serial.writeString(@errorName(err));
-                    serial.writeString("\n");
-                }
-                break;
-            };
+            const n = stream.readSlice(buf[total..]) catch break;
             if (n == 0) break;
             total += n;
             if (isResponseComplete(buf[0..total])) break;
@@ -182,10 +146,7 @@ pub const AiDaemon = struct {
         if (resp.body_offset >= raw_data.len) return null;
         const raw_body = raw_data[resp.body_offset..];
         if (resp.is_chunked) {
-            const dlen = http_mod.decodeChunkedBody(raw_body, decoded_buf) catch |err| {
-                serial.writeString("[aid] Chunked decode error: ");
-                serial.writeString(@errorName(err));
-                serial.writeString("\n");
+            const dlen = http_mod.decodeChunkedBody(raw_body, decoded_buf) catch {
                 return null;
             };
             return decoded_buf[0..dlen];
@@ -198,37 +159,25 @@ pub const AiDaemon = struct {
         prompt: []const u8,
         out_buf: []u8,
     ) usize {
-        const adapter = self.tls_adapter orelse return 0;
+        const stream = self.stream orelse return 0;
         if (!self.connectEndpoint()) return 0;
-        defer adapter.close();
+        defer stream.close();
 
         var req_buf: [16384]u8 = undefined;
         var body_buf: [16384]u8 = undefined;
-        const req_len = self.client.formatPromptRequest(&req_buf, &body_buf, prompt) catch |err| {
-            serial.writeString("[aid] formatPromptRequest error: ");
-            serial.writeString(@errorName(err));
-            serial.writeString("\n");
+        const req_len = self.client.formatPromptRequest(&req_buf, &body_buf, prompt) catch {
             return 0;
         };
 
-        adapter.writeAll(req_buf[0..req_len]) catch |err| {
-            serial.writeString("[aid] writeAll failed: ");
-            serial.writeString(@errorName(err));
-            serial.writeString("\n");
+        stream.writeAll(req_buf[0..req_len]) catch {
             return 0;
         };
 
-        const resp_buf = self.allocator.alloc(u8, 65536) catch return 0;
-        defer self.allocator.free(resp_buf);
-        const chunk_buf = self.allocator.alloc(u8, 65536) catch return 0;
-        defer self.allocator.free(chunk_buf);
-
-        const read_bytes = readFullResponse(adapter, resp_buf);
+        const read_bytes = readFullResponse(stream, &online_resp_buf);
         if (read_bytes == 0) return 0;
 
-        const body = extractResponseBody(resp_buf[0..read_bytes], chunk_buf) orelse return 0;
+        const body = extractResponseBody(online_resp_buf[0..read_bytes], &online_chunk_buf) orelse return 0;
         if (AiDaemon.extractResponseText(self.config.provider_type, body, out_buf)) |len| return len;
-        logProviderStatus(resp_buf[0..read_bytes], body);
         return 0;
     }
 
@@ -239,18 +188,6 @@ pub const AiDaemon = struct {
         if (p >= body.len or body[p] != '"') return null;
         const mlen = ai_provider.unescapeJsonString(body[p + 1 ..], out_buf);
         return if (mlen > 0) out_buf[0..mlen] else null;
-    }
-
-    fn logProviderStatus(raw_data: []const u8, body: []const u8) void {
-        const resp = http_mod.parseResponseHeaders(raw_data, raw_data.len) catch return;
-        serial.writeString("[aid] Provider HTTP ");
-        serial.writeDec(resp.status_code);
-        var msg_buf: [160]u8 = undefined;
-        if (extractErrorMessage(body, &msg_buf)) |msg| {
-            serial.writeString(": ");
-            serial.writeString(msg);
-        }
-        serial.writeString("\n");
     }
 
     pub fn step(self: *AiDaemon) void {

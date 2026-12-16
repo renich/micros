@@ -369,6 +369,9 @@ pub var storaged_daemon_id: ?u32 = null;
 /// Ring-3 netd daemon actor id, published by ring3_pilots at spawn.
 pub var netd_daemon_id: ?u32 = null;
 
+/// Ring-3 aid daemon actor id, published by ring3_pilots at spawn.
+pub var aid_daemon_id: ?u32 = null;
+
 /// Dedicated bridge mailbox actor id (ring3_pilots spawns it first).
 /// Bridge replies go here so the genesis supervisor drain (slot 0)
 /// never competes with bridge polls for the same inbox.

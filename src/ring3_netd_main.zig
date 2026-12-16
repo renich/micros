@@ -31,11 +31,15 @@ pub fn panic(msg: []const u8, stack_trace: ?*std.builtin.StackTrace, ret_addr: ?
     lm.exitNow();
 }
 
+/// Virtual connection id for the single stack TCP client slot.
+const CLIENT_CONN: u32 = 0xFFFFFFFE;
+
 const NetdCtx = struct {
     rounds: usize = 0,
     daemon: netd_mod.NetDaemon = undefined,
     shim_dev: device_mod.NetDevice = undefined,
     dhcp_outcome: u8 = 0,
+    client_owner: ?u16 = null,
 };
 
 var shim_vtable = device_mod.NetDevice.VTable{
@@ -191,11 +195,14 @@ fn handleRequest(ctx: *NetdCtx, req_id: u16, src: u64, req: []const u8) void {
     switch (kind) {
         1 => reply_len = listenReply(ctx, st, &reply, req_id, caller, data),
         2 => reply_len = acceptReply(ctx, st, &reply, req_id, caller, data),
-        3 => reply_len = recvReply(ctx, st, &reply, req_id, caller, data),
-        4 => reply_len = sendReply(ctx, st, &reply, req_id, caller, data),
-        5 => reply_len = closeReply(ctx, st, &reply, req_id, caller, data),
+        3 => reply_len = recvReply(ctx, st, &reply, req_id, src, caller, data),
+        4 => reply_len = sendReply(ctx, st, &reply, req_id, src, caller, data),
+        5 => reply_len = closeReply(ctx, st, &reply, req_id, src, caller, data),
         6 => reply_len = broadcastReply(ctx, st, &reply, req_id, data),
         7 => reply_len = dhcpStatusReply(ctx, &reply, req_id),
+        8 => reply_len = connectReply(ctx, st, &reply, req_id, src, data),
+        9 => reply_len = resolveReply(ctx, &reply, req_id, data),
+        10 => reply_len = dhcpEnsureReply(ctx, st, &reply, req_id),
         else => putHeader(&reply, kind, req_id, 1),
     }
     _ = lm.sendBulk(src, req_id, reply[0..reply_len]);
@@ -234,17 +241,24 @@ fn acceptReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, r
     return 8;
 }
 
-fn recvReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, caller: u32, data: []const u8) usize {
+fn recvReply(ctx: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, src: u64, caller: u32, data: []const u8) usize {
     putHeader(reply, 3, req_id, 0);
     const stack = st orelse return 4;
     const conn_id = readU32(data, 0);
+    if (conn_id == CLIENT_CONN) {
+        if (ctx.client_owner == null or ctx.client_owner.? != @as(u16, @truncate(src))) return 4;
+        const cap_len: usize = @intCast(@min(readU32(data, 4), @as(u32, REQ_MAX - 4)));
+        if (cap_len == 0) return 4;
+        const cn = ctx.daemon.recvTcp(reply[4..][0..cap_len]);
+        return 4 + cn;
+    }
     const max_len: usize = @intCast(@min(readU32(data, 4), @as(u32, REQ_MAX - 4)));
     if (max_len == 0) return 4;
     const n = stack.recvServer(conn_id, caller, reply[4..][0..max_len]);
     return 4 + n;
 }
 
-fn sendReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, caller: u32, data: []const u8) usize {
+fn sendReply(ctx: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, src: u64, caller: u32, data: []const u8) usize {
     const stack = st orelse {
         putHeader(reply, 4, req_id, 1);
         return 4;
@@ -252,6 +266,19 @@ fn sendReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req
     if (data.len < 4) {
         putHeader(reply, 4, req_id, 1);
         return 4;
+    }
+    if (readU32(data, 0) == CLIENT_CONN) {
+        if (ctx.client_owner == null or ctx.client_owner.? != @as(u16, @truncate(src))) {
+            putHeader(reply, 4, req_id, 1);
+            return 4;
+        }
+        const csent = ctx.daemon.sendTcp(data[4..]) catch {
+            putHeader(reply, 4, req_id, 1);
+            return 4;
+        };
+        putHeader(reply, 4, req_id, 0);
+        writeU32(reply, 4, @intCast(csent));
+        return 8;
     }
     const sent = stack.sendServer(readU32(data, 0), caller, data[4..]) catch {
         putHeader(reply, 4, req_id, 1);
@@ -262,11 +289,21 @@ fn sendReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req
     return 8;
 }
 
-fn closeReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, caller: u32, data: []const u8) usize {
+fn closeReply(ctx: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, src: u64, caller: u32, data: []const u8) usize {
     const stack = st orelse {
         putHeader(reply, 5, req_id, 1);
         return 4;
     };
+    if (readU32(data, 0) == CLIENT_CONN) {
+        if (ctx.client_owner == null or ctx.client_owner.? != @as(u16, @truncate(src))) {
+            putHeader(reply, 5, req_id, 1);
+            return 4;
+        }
+        ctx.daemon.closeTcp();
+        ctx.client_owner = null;
+        putHeader(reply, 5, req_id, 0);
+        return 4;
+    }
     stack.closeServer(readU32(data, 0), caller) catch {
         putHeader(reply, 5, req_id, 1);
         return 4;
@@ -289,6 +326,55 @@ fn broadcastReply(_: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8
 fn dhcpStatusReply(ctx: *NetdCtx, reply: *[REQ_MAX]u8, req_id: u16) usize {
     putHeader(reply, 7, req_id, 0);
     reply[4] = ctx.dhcp_outcome;
+    return 5;
+}
+
+fn connectReply(ctx: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16, src: u64, data: []const u8) usize {
+    const stack = st orelse {
+        putHeader(reply, 8, req_id, 1);
+        return 4;
+    };
+    if (data.len < 8) {
+        putHeader(reply, 8, req_id, 1);
+        return 4;
+    }
+    const src16: u16 = @truncate(src);
+    if (ctx.client_owner) |owner| {
+        if (owner != src16) {
+            putHeader(reply, 8, req_id, 1);
+            return 4;
+        }
+    }
+    const ip: [4]u8 = data[0..4].*;
+    const port: u16 = @intCast(@min(readU32(data, 4), 65535));
+    stack.connectTcp(ip, port) catch {
+        putHeader(reply, 8, req_id, 1);
+        return 4;
+    };
+    ctx.client_owner = src16;
+    putHeader(reply, 8, req_id, 0);
+    writeU32(reply, 4, CLIENT_CONN);
+    return 8;
+}
+
+fn resolveReply(ctx: *NetdCtx, reply: *[REQ_MAX]u8, req_id: u16, data: []const u8) usize {
+    const ip = ctx.daemon.resolveDns(data) catch {
+        putHeader(reply, 9, req_id, 1);
+        return 4;
+    };
+    putHeader(reply, 9, req_id, 0);
+    @memcpy(reply[4..8], &ip);
+    return 8;
+}
+
+fn dhcpEnsureReply(ctx: *NetdCtx, st: ?*stack_mod.NetworkStack, reply: *[REQ_MAX]u8, req_id: u16) usize {
+    putHeader(reply, 10, req_id, 0);
+    reply[4] = 0;
+    const stack = st orelse return 5;
+    if (!stack.dhcp_config.bound) {
+        _ = ctx.daemon.startDhcp() catch false;
+    }
+    if (stack.dhcp_config.bound) reply[4] = 1;
     return 5;
 }
 

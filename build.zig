@@ -192,9 +192,9 @@ pub fn build(b: *std.Build) void {
     netd_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(netd_ring3_exe);
 
-    // Ring-3 aid pilot (same link discipline; pure provider/tools/mock).
+    // Root at src/ so relative imports span kernel/ and userland/ trees.
     const aid_ring3_mod = b.createModule(.{
-        .root_source_file = b.path("src/userland/aid/ring3_main.zig"),
+        .root_source_file = b.path("src/ring3_aid_main.zig"),
         .target = ring3_target,
         .optimize = .ReleaseSmall,
         .pic = true,
@@ -206,15 +206,6 @@ pub fn build(b: *std.Build) void {
         .pic = true,
     });
     aid_ring3_mod.addImport("libmicros", libmicros_mod_aid);
-    inline for ([_][]const u8{ "provider", "tools", "mock" }) |name| {
-        const ai_mod = b.createModule(.{
-            .root_source_file = b.path(b.fmt("src/kernel/ai/{s}.zig", .{name})),
-            .target = ring3_target,
-            .optimize = .ReleaseSmall,
-            .pic = true,
-        });
-        aid_ring3_mod.addImport(name, ai_mod);
-    }
     aid_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
     aid_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     const aid_ring3_exe = b.addExecutable(.{

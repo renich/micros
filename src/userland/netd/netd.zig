@@ -153,16 +153,16 @@ pub const NetDaemon = struct {
 
     pub fn sendTcp(self: *NetDaemon, data: []const u8) !usize {
         if (self.stack) |st| {
-            const sent = try st.sendTcp(data);
+            try st.sendTcpData(data);
             self.tx_packet_count +%= 1;
-            return sent;
+            return data.len;
         }
         return 0;
     }
 
     pub fn recvTcp(self: *NetDaemon, buf: []u8) usize {
         if (self.stack) |st| {
-            const read = st.recvTcp(buf);
+            const read = st.readTcpData(buf);
             if (read > 0) self.rx_packet_count +%= 1;
             return read;
         }

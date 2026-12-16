@@ -94,13 +94,15 @@ typed ABI. Each daemon holds explicit device or endpoint tokens.
   UDP beacons are forwarded by the daemon as genesis bulk frames to
   the p2pd bridge. The kernel-resident halves under ``src/kernel/net/``
   move with it in later strikes.
-* **aid** (3,054 LOC, order M42.4): tool parser, dispatcher, and
-  LLM clients via ``ai_abi.zig``. Holds only an attenuated socket
-  over IPC. Provider endpoints, keys, and TLS policy live here,
-  never in Ring 0. The build-time ``ai_*`` kernel options remain as
-  boot-time configuration that constructs the ``ai_abi`` provider
-  config in main; no provider logic executes in Ring 0 beyond that
-  construction.
+* **aid** (3,054 LOC, order M42.4, excised): tool parser, dispatcher, and
+  LLM clients via ``ai_abi.zig`` fail-closed bulk bridge (kind 1
+  prompt). Holds only an attenuated socket over IPC. Provider
+  endpoints, keys, and TLS policy live in the Ring-3 daemon, never
+  in Ring 0. The build-time ``ai_*`` kernel options remain as
+  boot-time configuration published to the daemon at spawn over the
+  genesis bulk channel; no provider logic executes in Ring 0.
+  Tool-call parsing/dispatch stays kernel-side invoked by Macros
+  natives because it drives substrate spawn/CAS/grant services.
 * **gopd** (3,628 LOC, order M42.5): rasterizer, window manager,
   canvas, and input mux via ``window_abi.zig``. Holds the GOP
   framebuffer extent token. Input drivers move with it.
