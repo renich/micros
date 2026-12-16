@@ -11,6 +11,7 @@ const block_cache_mod = @import("../../kernel/storage/block_cache.zig");
 const cas_mod = @import("../../kernel/storage/cas.zig");
 const chunk_mod = @import("../../kernel/storage/chunk.zig");
 const ring_mod = @import("../../kernel/ipc/ring.zig");
+const root_dir_mod = @import("../../kernel/storage/root_dir.zig");
 const SpscRingBuffer = ring_mod.SpscRingBuffer;
 
 pub const DaemonState = enum(u8) {
@@ -184,6 +185,18 @@ pub const StorageDaemon = struct {
         const raw_hash = try cas.putChunk(.raw_blob, data, self.block_device);
         chunk_mod.formatHexHash(&raw_hash, out_hex);
         self.cas_objects_stored +%= 1;
+    }
+
+    /// Record the workspace catalog manifest hash as the catalog
+    /// sub-root of the CAS root directory. The daemon is the sole
+    /// superblock writer once spawned, so catalog root updates ride
+    /// the bridge here instead of the kernel fallback engine.
+    pub fn setCatalogRootHash(self: *StorageDaemon, root: *const [chunk_mod.HASH_SIZE]u8) !void {
+        if (self.state != .ready and self.state != .busy) return error.DeviceNotReady;
+        const cas = self.cas_engine orelse return error.CasUnavailable;
+        self.state = .busy;
+        defer self.state = .ready;
+        try root_dir_mod.setCatalogManifestHash(cas, self.block_device, root);
     }
 
     pub fn casLoad(self: *StorageDaemon, hex_hash: []const u8, out_buf: []u8) !usize {

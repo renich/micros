@@ -55,7 +55,7 @@ pub fn processClientIpc() usize {
     return 0;
 }
 
-const BRIDGE_MAX: usize = 4104;
+const BRIDGE_MAX: usize = 16392;
 
 var bridge_req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
 var bridge_reply_rx = bulk_mod.Reassembler{};
@@ -102,10 +102,19 @@ fn bridgePollReply(mailbox: u32, req_id: u16, out: []u8) BridgePoll {
 /// One prompt roundtrip to the Ring-3 aid daemon (kind 1). Returns
 /// the response length copied into `out`, or null when the daemon
 /// is absent, unresponsive, or the prompt exceeds the bridge cap.
+/// Single-flight guard: the aid daemon demultiplexes one mailbox for
+/// prompt intake and netd replies, so overlapping prompts (boot
+/// self-test racing a shell prompt) would interleave destructively.
+var bridge_locked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
 fn bridgePrompt(prompt: []const u8, out: []u8) ?usize {
     const dest = ring_mod.aid_daemon_id orelse return null;
     const mailbox = ring_mod.bridge_actor_id orelse return null;
     if (prompt.len + 3 > BRIDGE_MAX) return null;
+    while (bridge_locked.swap(true, .acquire)) {
+        fiber_mod.yield();
+    }
+    defer bridge_locked.store(false, .release);
     const req_id = bridge_req_counter.fetchAdd(1, .monotonic);
     bridge_req_buf[0] = 1;
     bridge_req_buf[1] = @truncate(mailbox);
@@ -114,7 +123,7 @@ fn bridgePrompt(prompt: []const u8, out: []u8) ?usize {
     if (!bridgeBulkSend(dest, req_id, bridge_req_buf[0 .. 3 + prompt.len])) return null;
     bridge_reply_rx = bulk_mod.Reassembler{};
     var attempts: usize = 0;
-    while (attempts < 4000) : (attempts += 1) {
+    while (attempts < 100_000) : (attempts += 1) {
         switch (bridgePollReply(mailbox, req_id, out)) {
             .pending => {},
             .failed => return null,

@@ -115,6 +115,7 @@ fn isUserlandSideExemption(importer: []const u8, target: []const u8) bool {
             "kernel/storage/block_cache.zig",
             "kernel/storage/cas.zig",
             "kernel/storage/chunk.zig",
+            "kernel/storage/root_dir.zig",
         });
     }
     return false;

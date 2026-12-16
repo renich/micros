@@ -95,6 +95,11 @@ pub fn casGetBridge(hex_hash: []const u8, out_buf: []u8) anyerror!usize {
 }
 
 pub fn persistCatalogRootBridge(root: *const [cas_chunk_mod.HASH_SIZE]u8) anyerror!void {
+    // The Ring-3 storaged daemon owns the superblock once spawned;
+    // writing the root directory from the fallback engine would race
+    // its generation counter. Bridge first, fallback only pre-spawn.
+    var scratch: [1]u8 = undefined;
+    if (bridgeBulkCall(5, root[0..32], &scratch) != null) return;
     const cas = fallback_cas orelse return error.NoStorage;
     try catalog_root_mod.persist(cas, block_device_ref, root);
 }

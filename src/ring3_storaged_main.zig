@@ -154,9 +154,24 @@ fn handleRequest(ctx: *StoragedCtx, req_id: u16, src: u64, req: []const u8) void
         2 => reply_len = casLoadReply(ctx, &reply, req_id, data),
         3 => reply_len = readSectorReply(ctx, &reply, req_id, data),
         4 => reply_len = writeSectorReply(ctx, &reply, req_id, data),
+        5 => reply_len = catalogRootReply(ctx, &reply, req_id, data),
         else => putHeader(&reply, kind, req_id, 1),
     }
     _ = lm.sendBulk(src, req_id, reply[0..reply_len]);
+}
+
+fn catalogRootReply(ctx: *StoragedCtx, reply: *[REQ_MAX]u8, req_id: u16, data: []const u8) usize {
+    if (data.len != 32) {
+        putHeader(reply, 5, req_id, 1);
+        return 4;
+    }
+    const hash: [32]u8 = data[0..32].*;
+    ctx.daemon.setCatalogRootHash(&hash) catch {
+        putHeader(reply, 5, req_id, 1);
+        return 4;
+    };
+    putHeader(reply, 5, req_id, 0);
+    return 4;
 }
 
 fn casStoreReply(ctx: *StoragedCtx, reply: *[REQ_MAX]u8, req_id: u16, data: []const u8) usize {

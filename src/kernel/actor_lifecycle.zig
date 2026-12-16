@@ -16,6 +16,7 @@ const serial = @import("serial.zig");
 const fb_mod = @import("fb.zig");
 const boot_info_mod = @import("boot_info.zig");
 const abi_mod = @import("abi.zig");
+const window_abi_mod = @import("compositor/window_abi.zig");
 const elf_loader = @import("elf_loader.zig");
 const pmm = @import("mem/pmm.zig");
 const syscall_mod = @import("arch/x86_64/syscall.zig");
@@ -225,6 +226,16 @@ pub fn delegateInitialCaps(child: *actor_mod.Actor, name: []const u8, source: []
             .object_id = 1,
             .data_addr = @intFromPtr(fb),
             .data_size = @sizeOf(fb_mod.Framebuffer),
+        });
+    } else if (window_abi_mod.getStoredFbInfo()) |info| {
+        // Gopd excised: authority token carries boot geometry; the
+        // Ring-3 daemon owns the scanout, natives bridge to it.
+        _ = try child.insertCap(.{
+            .cap_type = .framebuffer,
+            .rights = cap_mod.Rights.READ | cap_mod.Rights.WRITE,
+            .object_id = 1,
+            .data_addr = info.base_addr,
+            .data_size = info.size_bytes,
         });
     }
     const is_ush = std.mem.eql(u8, name, "ush") or std.mem.eql(u8, name, "ush.mx");

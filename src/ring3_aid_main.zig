@@ -27,7 +27,7 @@ pub fn panic(msg: []const u8, stack_trace: ?*std.builtin.StackTrace, ret_addr: ?
 }
 
 const CLIENT_CONN: u32 = 0xFFFFFFFE;
-const BRIDGE_MAX: usize = 4104;
+const BRIDGE_MAX: usize = 16392;
 
 const AidCtx = struct {
     rounds: usize = 0,
@@ -59,11 +59,15 @@ const Bridge = struct {
         if (lm.sendBulk(self.netd_actor, req_id, self.req_buf[0 .. 7 + data.len]) < 0) return null;
         self.rx = lm.bulk.Reassembler{};
         var polls: usize = 0;
-        while (polls < 200_000) : (polls += 1) {
+        while (polls < 2_000) : (polls += 1) {
             var frame: [48]u8 = undefined;
             const n = lm.ipcRecv(&frame);
             if (n <= 0) {
-                lm.yieldNow();
+                if ((polls & 15) == 15) {
+                    _ = lm.yieldCpu();
+                } else {
+                    lm.yieldNow();
+                }
                 continue;
             }
             const got = frame[0..@intCast(n)];
@@ -88,15 +92,26 @@ const BridgeTransport = struct {
     start: usize = 0,
     end: usize = 0,
     closed: bool = false,
+    empty_fills: usize = 0,
+    gave_up: bool = false,
 
     fn fill(self: *BridgeTransport) void {
-        if (self.start < self.end or self.closed) return;
+        if (self.start < self.end or self.closed or self.gave_up) return;
         var data: [8]u8 = undefined;
         std.mem.writeInt(u32, data[0..4], CLIENT_CONN, .little);
         std.mem.writeInt(u32, data[4..8], @as(u32, @intCast(self.buf.len)), .little);
-        const n = self.bridge.call(3, &data, &self.buf) orelse return;
+        const n = self.bridge.call(3, &data, &self.buf) orelse {
+            self.gave_up = true;
+            return;
+        };
         self.start = 0;
         self.end = n;
+        if (n == 0) {
+            self.empty_fills += 1;
+            if (self.empty_fills >= 50) self.gave_up = true;
+        } else {
+            self.empty_fills = 0;
+        }
     }
 };
 
@@ -139,7 +154,7 @@ fn transportWaitYield(_: *anyopaque) void {
 
 fn transportIsEof(ctx: *anyopaque) bool {
     const self: *BridgeTransport = @ptrCast(@alignCast(ctx));
-    return self.closed;
+    return self.closed or self.gave_up;
 }
 
 fn transportClose(ctx: *anyopaque) void {
@@ -187,6 +202,8 @@ const BridgeStream = struct {
         const cn = self.bridge.call(8, &data, &out) orelse return error.ConnectFailed;
         if (cn != 4 or std.mem.readInt(u32, &out, .little) != CLIENT_CONN) return error.ConnectFailed;
         self.transport.closed = false;
+        self.transport.gave_up = false;
+        self.transport.empty_fills = 0;
         try self.adapter.handshake(endpoint);
     }
 
