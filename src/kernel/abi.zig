@@ -708,9 +708,11 @@ test "ABI window and compositor native bindings" {
     window_abi.setWindowContext(&win_test_ctx);
     defer window_abi.clearWindowContext();
 
+    // Excised: kernel natives are fail-closed bridge clients; with
+    // no daemon registered they return historical sentinels.
     var create_args = [_]Value{ Value{ .string = "Terminal" }, Value{ .integer = 320 }, Value{ .integer = 240 }, Value{ .integer = 0 } };
     const win_id_val = try window_abi.nativeSysWindowCreate(&env.vm, &create_args);
-    try std.testing.expectEqual(@as(i64, 1), win_id_val.integer);
+    try std.testing.expectEqual(@as(i64, -1), win_id_val.integer);
 
     var drect_args = [_]Value{ Value{ .integer = 1 }, Value{ .integer = 0 }, Value{ .integer = 0 }, Value{ .integer = 50 }, Value{ .integer = 50 }, Value{ .integer = 0x00FF_0000 } };
     _ = try window_abi.nativeSysWindowDrawRect(&env.vm, &drect_args);
@@ -720,18 +722,18 @@ test "ABI window and compositor native bindings" {
 
     var flush_args = [_]Value{};
     const flush_val = try window_abi.nativeSysCompositorFlush(&env.vm, &flush_args);
-    try std.testing.expect(flush_val.boolean);
+    try std.testing.expect(!flush_val.boolean);
 
     const ptr_val = try window_abi.nativeSysPointerRead(&env.vm, &flush_args);
-    try std.testing.expect(ptr_val.integer != -1);
+    try std.testing.expectEqual(@as(i64, -1), ptr_val.integer);
 
     var focus_args = [_]Value{Value{ .integer = 1 }};
     const focus_val = try window_abi.nativeSysWindowFocus(&env.vm, &focus_args);
-    try std.testing.expect(focus_val.boolean);
+    try std.testing.expect(!focus_val.boolean);
 
     var close_args = [_]Value{Value{ .integer = 1 }};
     const close_val = try window_abi.nativeSysWindowClose(&env.vm, &close_args);
-    try std.testing.expect(close_val.boolean);
+    try std.testing.expect(!close_val.boolean);
 }
 
 test "sys_ipc_recv rejects unauthorized non-genesis actors without capability" {

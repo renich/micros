@@ -132,6 +132,21 @@ pub const Canvas = struct {
         };
     }
 
+    /// Canvas over caller-owned pixels (the mapped GOP scanout in
+    /// the Ring-3 gopd daemon). Zeroes the surface like init.
+    pub fn initWithPixels(allocator: std.mem.Allocator, pixels: []align(PAGE_ALIGNMENT) u32, width: u32, height: u32, stride: u32, format: PixelFormat) Canvas {
+        @memset(pixels, 0);
+        return Canvas{
+            .pixels = pixels,
+            .width = width,
+            .height = height,
+            .stride = stride,
+            .format = format,
+            .damage = DamageRect.empty(),
+            .allocator = allocator,
+        };
+    }
+
     pub fn deinit(self: *Canvas) void {
         self.allocator.free(self.pixels);
     }

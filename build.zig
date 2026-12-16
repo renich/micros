@@ -215,9 +215,9 @@ pub fn build(b: *std.Build) void {
     aid_ring3_exe.image_base = 0x600000000000;
     b.installArtifact(aid_ring3_exe);
 
-    // Ring-3 gopd pilot (same link discipline; pure font/hypertree).
+    // Root at src/ so relative imports span kernel/ and userland/ trees.
     const gopd_ring3_mod = b.createModule(.{
-        .root_source_file = b.path("src/userland/gopd/ring3_main.zig"),
+        .root_source_file = b.path("src/ring3_gopd_main.zig"),
         .target = ring3_target,
         .optimize = .ReleaseSmall,
         .pic = true,
@@ -228,21 +228,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSmall,
         .pic = true,
     });
-    const font_mod = b.createModule(.{
-        .root_source_file = b.path("src/kernel/font.zig"),
-        .target = ring3_target,
-        .optimize = .ReleaseSmall,
-        .pic = true,
-    });
-    const hypertree_mod = b.createModule(.{
-        .root_source_file = b.path("src/userland/gopd/hypertree.zig"),
-        .target = ring3_target,
-        .optimize = .ReleaseSmall,
-        .pic = true,
-    });
     gopd_ring3_mod.addImport("libmicros", libmicros_mod_gopd);
-    gopd_ring3_mod.addImport("font", font_mod);
-    gopd_ring3_mod.addImport("hypertree", hypertree_mod);
     gopd_ring3_mod.addAssemblyFile(b.path("src/libmicros/start.s"));
     gopd_ring3_mod.addAssemblyFile(b.path("src/macros/context_switch.s"));
     const gopd_ring3_exe = b.addExecutable(.{

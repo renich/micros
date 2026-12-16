@@ -923,6 +923,7 @@ fn initRing3Proof() void {
     if (!spawnProofActor()) return;
     ring3_pilots.spawnAll(global_kernel_allocator);
     if (global_ai_cfg) |*cfg| ring3_pilots.sendAidConfig(cfg);
+    if (abi_mod.window_abi.getStoredFbInfo()) |info| ring3_pilots.sendGopConfig(info);
 }
 
 const Ring3Watch = struct {
@@ -933,6 +934,7 @@ const Ring3Watch = struct {
     sto_tried: bool = false,
     net_tried: bool = false,
     aid_tried: bool = false,
+    gop_tried: bool = false,
 };
 
 fn ring3Supervision(watch: *Ring3Watch) void {
@@ -955,6 +957,7 @@ fn ring3Supervision(watch: *Ring3Watch) void {
         .{ .tried = &watch.sto_tried, .ready = ring3_pilots.storagedReady(), .name = "storage", .run = abi_mod.storage_abi.bridgeSelfTest },
         .{ .tried = &watch.net_tried, .ready = ring3_pilots.netdReady(), .name = "net", .run = abi_mod.net_abi.bridgeSelfTest },
         .{ .tried = &watch.aid_tried, .ready = ring3_pilots.aidReady(), .name = "ai", .run = abi_mod.ai_abi.bridgeSelfTest },
+        .{ .tried = &watch.gop_tried, .ready = ring3_pilots.gopdReady(), .name = "gop", .run = abi_mod.window_abi.bridgeSelfTest },
     };
     for (probes) |probe| {
         if (probe.tried.* or !probe.ready) continue;

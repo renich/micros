@@ -67,7 +67,37 @@ pub const GopDaemon = struct {
             fb_info.format,
         );
         errdefer canvas.deinit();
+        return finishInit(allocator, fb_info, fb_cap, canvas);
+    }
 
+    /// Ring-3 variant: the canvas draws directly into the mapped
+    /// GOP scanout slice published by the kernel at spawn. Stride
+    /// comes from the boot framebuffer geometry (padded lines).
+    pub fn initOnScanout(
+        allocator: std.mem.Allocator,
+        fb_info: boot_info_mod.FramebufferInfo,
+        fb_cap: cap_mod.Capability,
+        scanout: []align(4096) u32,
+        stride_px: u32,
+    ) !GopDaemon {
+        try validateInit(fb_info, fb_cap);
+        const canvas = compositor_mod.Canvas.initWithPixels(
+            allocator,
+            scanout,
+            fb_info.width,
+            fb_info.height,
+            stride_px,
+            fb_info.format,
+        );
+        return finishInit(allocator, fb_info, fb_cap, canvas);
+    }
+
+    fn finishInit(
+        allocator: std.mem.Allocator,
+        fb_info: boot_info_mod.FramebufferInfo,
+        fb_cap: cap_mod.Capability,
+        canvas: compositor_mod.Canvas,
+    ) !GopDaemon {
         var wm = compositor_mod.WindowManager.init(allocator, fb_info.width, fb_info.height);
         errdefer wm.deinit();
 

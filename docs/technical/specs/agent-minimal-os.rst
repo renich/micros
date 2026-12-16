@@ -103,9 +103,11 @@ typed ABI. Each daemon holds explicit device or endpoint tokens.
   genesis bulk channel; no provider logic executes in Ring 0.
   Tool-call parsing/dispatch stays kernel-side invoked by Macros
   natives because it drives substrate spawn/CAS/grant services.
-* **gopd** (3,628 LOC, order M42.5): rasterizer, window manager,
-  canvas, and input mux via ``window_abi.zig``. Holds the GOP
-  framebuffer extent token. Input drivers move with it.
+* **gopd** (3,628 LOC, order M42.5, excised): rasterizer, window manager,
+  canvas, and input mux via ``window_abi.zig`` fail-closed bulk bridge.
+  Holds the GOP framebuffer extent token as a spawn-time scanout
+  mapping at ``GOP_USER_VA``; the daemon canvas draws directly into
+  the mapped scanout. Input drivers move with it.
 
 Hardware enablement follows staging: Tier 1 VirtIO on QEMU/KVM,
 Tier 2 UEFI GOP plus NVMe/e1000 on bare metal, Tier 3 consumer

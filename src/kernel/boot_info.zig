@@ -3,6 +3,11 @@
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4D494352_4F534B45; // "MICROSKE"
 
+/// Fixed user VA where the GOP scanout is mapped into the Ring-3
+/// gopd daemon at spawn (framebuffer token mapping). Below the ELF
+/// load base (0x6000_0000_0000) and the Ring-3 stack region.
+pub const GOP_USER_VA: u64 = 0x5000_0000_0000;
+
 pub const PixelFormat = enum(u32) {
     rgb_888 = 1,
     bgr_888 = 2,

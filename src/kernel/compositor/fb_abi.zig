@@ -6,6 +6,7 @@ const fb_mod = @import("../fb.zig");
 const cap_mod = @import("../cap/capability.zig");
 const eval_mod = @import("../../macros/eval.zig");
 const Value = eval_mod.Value;
+const window_abi = @import("window_abi.zig");
 
 pub var active_fb: ?*fb_mod.Framebuffer = null;
 pub var caller_auth_fn: ?*const fn (cap_type: cap_mod.CapType, rights: u16) bool = null;
@@ -30,9 +31,10 @@ pub fn nativeSysFbClear(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     if (args.len != 1 or args[0] != .integer) return error.InvalidArgs;
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
     const color = castToU32(args[0].integer) orelse return error.InvalidArgs;
-    if (active_fb) |fb| {
-        fb.clear(color);
-    }
+    var data: [4]u8 = undefined;
+    std.mem.writeInt(u32, &data, color, .little);
+    var out: [4]u8 = undefined;
+    _ = window_abi.bridgeCall(8, 0, &data, &out);
     return Value{ .nil = {} };
 }
 
@@ -48,9 +50,15 @@ pub fn nativeSysFbDrawString(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const y = castToU32(args[1].integer) orelse return error.InvalidArgs;
     const color = castToU32(args[3].integer) orelse return error.InvalidArgs;
     const bg = castToU32(args[4].integer) orelse return error.InvalidArgs;
-    if (active_fb) |fb| {
-        fb.drawString(x, y, args[2].string, color, bg);
-    }
+    if (args[2].string.len + 16 > 4104) return Value{ .nil = {} };
+    var data: [4104]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], x, .little);
+    std.mem.writeInt(u32, data[4..8], y, .little);
+    std.mem.writeInt(u32, data[8..12], color, .little);
+    std.mem.writeInt(u32, data[12..16], bg, .little);
+    @memcpy(data[16..][0..args[2].string.len], args[2].string);
+    var out: [4]u8 = undefined;
+    _ = window_abi.bridgeCall(9, 0, data[0 .. 16 + args[2].string.len], &out);
     return Value{ .nil = {} };
 }
 
@@ -67,8 +75,13 @@ pub fn nativeSysFbDrawRect(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     const w = castToU32(args[2].integer) orelse return error.InvalidArgs;
     const h = castToU32(args[3].integer) orelse return error.InvalidArgs;
     const color = castToU32(args[4].integer) orelse return error.InvalidArgs;
-    if (active_fb) |fb| {
-        fb.drawRect(x, y, w, h, color);
-    }
+    var data: [20]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], x, .little);
+    std.mem.writeInt(u32, data[4..8], y, .little);
+    std.mem.writeInt(u32, data[8..12], w, .little);
+    std.mem.writeInt(u32, data[12..16], h, .little);
+    std.mem.writeInt(u32, data[16..20], color, .little);
+    var out: [4]u8 = undefined;
+    _ = window_abi.bridgeCall(10, 0, &data, &out);
     return Value{ .nil = {} };
 }

@@ -14,6 +14,7 @@ const fiber_mod = @import("../macros/fiber.zig");
 const vmm = @import("mem/vmm.zig");
 const serial = @import("serial.zig");
 const fb_mod = @import("fb.zig");
+const boot_info_mod = @import("boot_info.zig");
 const abi_mod = @import("abi.zig");
 const elf_loader = @import("elf_loader.zig");
 const pmm = @import("mem/pmm.zig");
@@ -463,14 +464,14 @@ fn segmentOverlapsRing3Stack(image: elf_loader.LoadedImage) bool {
 }
 
 pub fn spawnRing3Actor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
-    return spawnRing3ActorImpl(allocator, name, elf_bytes, false, false);
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, .{});
 }
 
 /// Serving-daemon variant: the child also receives the genesis
 /// storage_device capability (READ|WRITE, object 5) so its cap-gated
 /// dev_read/dev_write syscalls reach the boot block device.
 pub fn spawnRing3StoragedActor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
-    return spawnRing3ActorImpl(allocator, name, elf_bytes, true, false);
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, .{ .grant_storage = true });
 }
 
 /// Serving-daemon variant: the child also receives the genesis
@@ -478,7 +479,36 @@ pub fn spawnRing3StoragedActor(allocator: std.mem.Allocator, name: []const u8, e
 /// net_tx_frame/net_rx_frame/net_mac syscalls reach the virtio-net
 /// driver mechanism.
 pub fn spawnRing3NetdActor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8) !u32 {
-    return spawnRing3ActorImpl(allocator, name, elf_bytes, false, true);
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, .{ .grant_network = true });
+}
+
+const SpawnOpts = struct {
+    grant_storage: bool = false,
+    grant_network: bool = false,
+    fb_phys: u64 = 0,
+    fb_size: usize = 0,
+};
+
+/// Serving-daemon variant: the GOP scanout physical range is mapped
+/// user-writable at boot_info.GOP_USER_VA in the child address space
+/// (framebuffer token mapping for the Ring-3 display daemon).
+pub fn spawnRing3GopdActor(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8, fb_phys: u64, fb_size: usize) !u32 {
+    return spawnRing3ActorImpl(allocator, name, elf_bytes, .{ .fb_phys = fb_phys, .fb_size = fb_size });
+}
+
+fn mapFramebuffer(pml4_phys: u64, fb_phys: u64, fb_size: usize) !void {
+    if (fb_phys == 0 or fb_size == 0) return;
+    if ((fb_phys & 0xFFF) != 0) return error.MapFailed;
+    if (fb_size > 64 * 1024 * 1024) return error.MapFailed;
+    const nx_bit: u64 = if (syscall_mod.nx_supported) vmm.PAGE_NO_EXECUTE else 0;
+    const flags = vmm.PAGE_PRESENT | vmm.PAGE_USER | vmm.PAGE_WRITABLE | vmm.PAGE_MMIO | nx_bit;
+    const pages = (fb_size + 4095) / 4096;
+    for (0..pages) |i| {
+        const virt = boot_info_mod.GOP_USER_VA + @as(u64, @intCast(i)) * 4096;
+        const phys = fb_phys + @as(u64, @intCast(i)) * 4096;
+        if (!vmm.mapPage(pml4_phys, virt, phys, flags)) return error.MapFailed;
+        if (!vmm.allowUserAccess(pml4_phys, virt)) return error.MapFailed;
+    }
 }
 
 fn grantDaemonDeviceCaps(child: *actor_mod.Actor, grant_storage: bool, grant_network: bool) !void {
@@ -502,7 +532,7 @@ fn grantDaemonDeviceCaps(child: *actor_mod.Actor, grant_storage: bool, grant_net
     }
 }
 
-fn spawnRing3ActorImpl(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8, grant_storage: bool, grant_network: bool) !u32 {
+fn spawnRing3ActorImpl(allocator: std.mem.Allocator, name: []const u8, elf_bytes: []const u8, opts: SpawnOpts) !u32 {
     const reg = global_registry orelse return error.NoRegistry;
     const sched = global_sched orelse return error.SchedulerNotReady;
     const image = try elf_loader.parseElf(elf_bytes);
@@ -512,6 +542,7 @@ fn spawnRing3ActorImpl(allocator: std.mem.Allocator, name: []const u8, elf_bytes
     errdefer if (!owned) vmm.destroyActorAddressSpace(pml4_phys);
     try elf_loader.mapElf(pml4_phys, elf_bytes, image);
     const user_rsp = try mapRing3Stack(pml4_phys);
+    try mapFramebuffer(pml4_phys, opts.fb_phys, opts.fb_size);
     const child = try reg.spawn(allocator, actor_mod.GENESIS_ACTOR_ID, name, 16, pml4_phys);
     owned = true;
     errdefer reg.terminate(allocator, child.id) catch {};
@@ -522,7 +553,7 @@ fn spawnRing3ActorImpl(allocator: std.mem.Allocator, name: []const u8, elf_bytes
         .data_addr = 0,
         .data_size = 0,
     });
-    try grantDaemonDeviceCaps(child, grant_storage, grant_network);
+    try grantDaemonDeviceCaps(child, opts.grant_storage, opts.grant_network);
     const act_ctx = try allocator.create(Ring3ThreadContext);
     errdefer allocator.destroy(act_ctx);
     act_ctx.* = .{ .allocator = allocator, .actor = child, .entry = image.entry, .user_rsp = user_rsp };

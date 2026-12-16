@@ -10,6 +10,8 @@ const actor_mod = @import("actor.zig");
 const syscall = @import("arch/x86_64/syscall.zig");
 const bulk = @import("../libmicros/bulk.zig");
 const provider_mod = @import("ai/provider.zig");
+const window_abi_mod = @import("compositor/window_abi.zig");
+const boot_info_mod = @import("boot_info.zig");
 const ipc_ring = @import("ipc/ring.zig");
 
 const pkgd_ring3_elf = @embedFile("pkgd_ring3_elf");
@@ -30,6 +32,7 @@ var p2pd_ready: bool = false;
 var storaged_ready: bool = false;
 var netd_ready: bool = false;
 var aid_ready: bool = false;
+var gopd_ready: bool = false;
 var bulk_done: bool = false;
 var bulk_rx = bulk.Reassembler{};
 var bulk_buf: [512]u8 = undefined;
@@ -93,12 +96,27 @@ pub fn aidReady() bool {
     return aid_ready;
 }
 
+pub fn gopdReady() bool {
+    return gopd_ready;
+}
+
 /// Hook for complete bulk messages arriving at the genesis inbox
 /// (e.g. netd UDP beacon forwards). Set once by kernel main.
 pub var bulk_hook: ?*const fn (payload: []const u8) void = null;
 
 pub fn setBulkHook(hook: ?*const fn (payload: []const u8) void) void {
     bulk_hook = hook;
+}
+
+fn gopdDone() bool {
+    // gopd is a long-lived serving daemon after its pilot proof:
+    // done means it reported readiness and is still registered alive.
+    if (!gopd_ready) return false;
+    const aid = gopd_id orelse return false;
+    const reg = actor_mod.active_registry orelse return false;
+    const act = reg.get(aid) orelse return false;
+    defer act.release();
+    return true;
 }
 
 fn aidDone() bool {
@@ -135,12 +153,38 @@ fn storagedDone() bool {
 }
 
 pub fn allDone() bool {
-    return pkgdDone() and p2pdDone() and storagedDone() and netdDone() and aidDone() and
-        actorDone(gopd_id);
+    return pkgdDone() and p2pdDone() and storagedDone() and netdDone() and aidDone() and gopdDone();
 }
 
 fn spawnPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
     const pid = actor_lifecycle.spawnRing3Actor(alloc, name, elf) catch |err| {
+        serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
+        serial.writeString(name);
+        serial.writeString(": ");
+        serial.writeString(@errorName(err));
+        serial.writeString("\n");
+        return null;
+    };
+    serial.writeString("[kernel] Ring-3 ");
+    serial.writeString(name);
+    serial.writeString(" actor spawned id=");
+    serial.writeDec(pid);
+    serial.writeString("\n");
+    return pid;
+}
+
+fn spawnGopdPilot(name: []const u8, elf: []const u8, alloc: std.mem.Allocator) ?u32 {
+    const fb = window_abi_mod.getStoredFbInfo();
+    const pid = if (fb) |info| blk: {
+        break :blk actor_lifecycle.spawnRing3GopdActor(alloc, name, elf, info.base_addr, info.size_bytes) catch |err| {
+            serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
+            serial.writeString(name);
+            serial.writeString(": ");
+            serial.writeString(@errorName(err));
+            serial.writeString("\n");
+            return null;
+        };
+    } else actor_lifecycle.spawnRing3Actor(alloc, name, elf) catch |err| {
         serial.writeString("[kernel] Ring-3 pilot spawn failed: ");
         serial.writeString(name);
         serial.writeString(": ");
@@ -211,7 +255,9 @@ pub fn spawnAll(alloc: std.mem.Allocator) void {
     aid_id = spawnPilot("aid-ring3", aid_ring3_elf, alloc);
     if (aid_id == null) return;
     ipc_ring.aid_daemon_id = aid_id;
-    gopd_id = spawnPilot("gopd-ring3", gopd_ring3_elf, alloc);
+    gopd_id = spawnGopdPilot("gopd-ring3", gopd_ring3_elf, alloc);
+    if (gopd_id == null) return;
+    ipc_ring.gopd_daemon_id = gopd_id;
 }
 
 /// Returns true when the completed bulk frame was consumed by the
@@ -249,6 +295,19 @@ pub fn sendAidConfig(cfg: *const provider_mod.ProviderConfig) void {
     off = putField(off, cfg.api_key);
     off = putField(off, cfg.thinking_level);
     sendBulkFrame(aid, 0xA1D0, aid_cfg_buf[0..off]);
+}
+
+/// Publish boot framebuffer geometry to the Ring-3 gopd daemon
+/// (scanout already mapped at GOP_USER_VA by the spawn path).
+pub fn sendGopConfig(info: boot_info_mod.FramebufferInfo) void {
+    const gid = gopd_id orelse return;
+    var buf: [17]u8 = undefined;
+    buf[0] = 'C';
+    std.mem.writeInt(u32, buf[1..5], info.width, .little);
+    std.mem.writeInt(u32, buf[5..9], info.height, .little);
+    std.mem.writeInt(u32, buf[9..13], info.stride, .little);
+    std.mem.writeInt(u32, buf[13..17], @intFromEnum(info.format), .little);
+    sendBulkFrame(gid, 0x60D0, &buf);
 }
 
 fn putU16(off: usize, v: u16) usize {
@@ -310,6 +369,7 @@ pub fn drainGenesisIpc() void {
         if (std.mem.eql(u8, payload, "STO3IPC!")) storaged_ready = true;
         if (std.mem.eql(u8, payload, "NET3IPC!")) netd_ready = true;
         if (std.mem.eql(u8, payload, "AID3IPC!")) aid_ready = true;
+        if (std.mem.eql(u8, payload, "GOP3IPC!")) gopd_ready = true;
         serial.writeString("[kernel] IPC genesis inbox: ");
         serial.writeString(payload);
         serial.writeString("\n");

@@ -14,6 +14,9 @@ const cap_mod = @import("../cap/capability.zig");
 const fb_mod = @import("../fb.zig");
 const gopd_mod = @import("../../userland/gopd/gopd.zig");
 const boot_info_mod = @import("../boot_info.zig");
+const ring_mod = @import("../ipc/ring.zig");
+const bulk_mod = @import("../../libmicros/bulk.zig");
+const fiber_mod = @import("../../macros/fiber.zig");
 
 pub const WindowContext = struct {
     wm: ?*WindowManager = null,
@@ -24,63 +27,146 @@ pub const WindowContext = struct {
     check_auth_fn: ?*const fn (cap_type: cap_mod.CapType, rights: u16) bool = null,
 };
 
-var owned_daemon: ?gopd_mod.GopDaemon = null;
-var owned_fb: ?fb_mod.Framebuffer = null;
+// Excised daemon boundary: the window manager, canvas, and input
+// mux now live in the Ring-3 gopd daemon (src/ring3_gopd_main.zig)
+// over the spawn-mapped GOP scanout. The kernel retains only the
+// stored boot framebuffer geometry (for spawn mapping/config) and
+// this fail-closed bulk bridge preserving historical sentinels.
+var stored_fb_info: ?boot_info_mod.FramebufferInfo = null;
 
 /// Genesis CSpace object id for the framebuffer (assigned in kernel main).
 pub const FB_OBJECT_ID: u32 = 1;
 
 pub fn initDisplay(allocator: std.mem.Allocator, fb_info: boot_info_mod.FramebufferInfo) !void {
+    _ = allocator;
     if (fb_info.base_addr == 0) return error.InvalidFramebuffer;
-    if (owned_daemon != null) return error.AlreadyInitialized;
-    const fb_cap = cap_mod.Capability{
-        .cap_type = .framebuffer,
-        .rights = cap_mod.Rights.WRITE | cap_mod.Rights.READ,
-        .object_id = FB_OBJECT_ID,
-        .data_addr = fb_info.base_addr,
-        .data_size = fb_info.size_bytes,
-    };
-    // Publish neither field until the daemon constructs successfully, so
-    // a failed init leaves no half-owned framebuffer behind.
-    const daemon = try gopd_mod.GopDaemon.init(allocator, fb_info, fb_cap);
-    owned_fb = fb_mod.Framebuffer.init(fb_info);
-    owned_daemon = daemon;
+    if (stored_fb_info != null) return error.AlreadyInitialized;
+    stored_fb_info = fb_info;
 }
 
 pub fn deinitDisplay() void {
-    if (owned_daemon) |*daemon| daemon.deinit();
-    owned_daemon = null;
-    owned_fb = null;
+    stored_fb_info = null;
+}
+
+pub fn getStoredFbInfo() ?boot_info_mod.FramebufferInfo {
+    return stored_fb_info;
 }
 
 pub fn getFramebuffer() ?*fb_mod.Framebuffer {
-    if (owned_fb) |*fb| return fb;
     return null;
 }
 
 pub fn getWindowManager() ?*WindowManager {
-    if (owned_daemon) |*daemon| return &daemon.wm;
     return null;
 }
 
 pub fn getCanvas() ?*Canvas {
-    if (owned_daemon) |*daemon| return &daemon.canvas;
     return null;
 }
 
 pub fn getPointer() ?*PointerState {
-    if (owned_daemon) |*daemon| return &daemon.pointer;
     return null;
 }
 
 pub fn pollDisplayed() usize {
-    var daemon = &(owned_daemon orelse return 0);
-    if (!daemon.canvas.damage.isEmpty()) {
-        daemon.poll();
-        daemon.renderHyperTree();
-        return 1;
-    }
+    // The Ring-3 daemon composes and presents in its serving loop.
     return 0;
+}
+
+const BRIDGE_MAX: usize = 4104;
+
+var bridge_req_counter: std.atomic.Value(u16) = std.atomic.Value(u16).init(1);
+var bridge_reply_rx = bulk_mod.Reassembler{};
+var bridge_req_buf: [BRIDGE_MAX]u8 = undefined;
+var bridge_reply_buf: [BRIDGE_MAX]u8 = undefined;
+
+fn bridgeBulkSend(dest: u32, msg_id: u16, payload: []const u8) bool {
+    var offset: usize = 0;
+    while (offset < payload.len) {
+        const end = @min(offset + bulk_mod.CHUNK_DATA_MAX, payload.len);
+        var frame: [bulk_mod.FRAME_PAYLOAD_MAX]u8 = undefined;
+        const flen = bulk_mod.encodeChunk(
+            &frame,
+            msg_id,
+            @intCast(offset),
+            @intCast(payload.len),
+            payload[offset..end],
+        );
+        if (!ring_mod.sendToActor(dest, frame[0..flen])) return false;
+        offset = end;
+    }
+    return true;
+}
+
+const BridgePoll = union(enum) { pending, failed, complete: usize };
+
+fn bridgePollReply(mailbox: u32, req_id: u16, kind: u8, out: []u8) BridgePoll {
+    var frame: ring_mod.MessageFrame = undefined;
+    if (!ring_mod.recvFromSlot(mailbox, &frame)) return .pending;
+    const n: usize = @min(frame.payload_len, frame.payload.len);
+    const p = frame.payload[0..n];
+    if (n == 0 or p[0] != bulk_mod.BULK_KIND) return .pending;
+    if (bridge_reply_rx.feed(p, &bridge_reply_buf) != .complete) return .pending;
+    const reply = bridge_reply_buf[0..bridge_reply_rx.total];
+    const done_id = bridge_reply_rx.msg_id;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    if (done_id != req_id) return .pending;
+    if (reply.len < 4 or reply[0] != kind or reply[3] != 0) return .failed;
+    const dn = @min(reply.len - 4, out.len);
+    @memcpy(out[0..dn], reply[4..][0..dn]);
+    return .{ .complete = dn };
+}
+
+/// One bulk roundtrip to the Ring-3 gopd daemon. Request header:
+/// [kind][mailbox u16 LE][caller u32 LE][data...]. Kinds: 1 create,
+/// 2 close, 3 focus, 4 draw_rect, 5 draw_string, 6 commit,
+/// 7 pointer_read, 8 fb_clear, 9 fb_draw_string, 10 fb_draw_rect.
+/// Single-flight: cooperative callers must not overlap bridge calls.
+pub fn bridgeCall(kind: u8, caller: u32, data: []const u8, out: []u8) ?usize {
+    const dest = ring_mod.gopd_daemon_id orelse return null;
+    const mailbox = ring_mod.bridge_actor_id orelse return null;
+    if (data.len + 7 > BRIDGE_MAX) return null;
+    const req_id = bridge_req_counter.fetchAdd(1, .monotonic);
+    bridge_req_buf[0] = kind;
+    bridge_req_buf[1] = @truncate(mailbox);
+    bridge_req_buf[2] = @truncate(mailbox >> 8);
+    std.mem.writeInt(u32, bridge_req_buf[3..7], caller, .little);
+    @memcpy(bridge_req_buf[7..][0..data.len], data);
+    if (!bridgeBulkSend(dest, req_id, bridge_req_buf[0 .. 7 + data.len])) return null;
+    bridge_reply_rx = bulk_mod.Reassembler{};
+    var attempts: usize = 0;
+    while (attempts < 4000) : (attempts += 1) {
+        switch (bridgePollReply(mailbox, req_id, kind, out)) {
+            .pending => {},
+            .failed => return null,
+            .complete => |dn| return dn,
+        }
+        fiber_mod.yield();
+    }
+    return null;
+}
+
+fn bridgeU32(kind: u8, caller: u32, arg: u32, out: []u8) ?usize {
+    var data: [4]u8 = undefined;
+    std.mem.writeInt(u32, &data, arg, .little);
+    return bridgeCall(kind, caller, &data, out);
+}
+
+fn replyU32(bytes: []const u8) u32 {
+    var raw: [4]u8 = [_]u8{0} ** 4;
+    @memcpy(raw[0..@min(bytes.len, 4)], bytes[0..@min(bytes.len, 4)]);
+    return std.mem.readInt(u32, &raw, .little);
+}
+
+fn putU32(buf: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, buf[off..][0..4], v, .little);
+}
+
+/// Boot-time transport proof: commit roundtrip succeeds.
+pub fn bridgeSelfTest() bool {
+    var out: [1]u8 = undefined;
+    const n = bridgeCall(6, 0, "", &out) orelse return false;
+    return n == 1 and out[0] == 1;
 }
 
 var active_win_ctx: ?*WindowContext = null;
@@ -104,6 +190,11 @@ fn castToU32(val: i64) ?u32 {
     return @intCast(val);
 }
 
+fn bridgeCaller() u32 {
+    const ctx = active_win_ctx orelse return 0;
+    return ctx.supervisor_id;
+}
+
 pub fn nativeSysWindowCreate(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     if (args.len != 4 or args[0] != .string or args[1] != .integer or
@@ -112,41 +203,44 @@ pub fn nativeSysWindowCreate(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
         return error.InvalidArgs;
     }
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .integer = -1 };
-    const wm = ctx.wm orelse return Value{ .integer = -1 };
+    if (active_win_ctx == null) return Value{ .integer = -1 };
 
     const w = castToU32(args[1].integer) orelse return error.InvalidArgs;
     const h = castToU32(args[2].integer) orelse return error.InvalidArgs;
-    const mode: WindowMode = if (args[3].integer == 1) .floating else .tiled;
+    const mode: u32 = if (args[3].integer == 1) 1 else 0;
 
-    const win = wm.createWindow(ctx.supervisor_id, args[0].string, w, h, mode) catch {
-        return Value{ .integer = -1 };
-    };
-    return Value{ .integer = @intCast(win.id) };
+    var data: [BRIDGE_MAX]u8 = undefined;
+    if (args[0].string.len + 14 > data.len) return Value{ .integer = -1 };
+    std.mem.writeInt(u16, data[0..2], @intCast(args[0].string.len), .little);
+    @memcpy(data[2..][0..args[0].string.len], args[0].string);
+    const off = 2 + args[0].string.len;
+    putU32(&data, off, w);
+    putU32(&data, off + 4, h);
+    putU32(&data, off + 8, mode);
+    var out: [4]u8 = undefined;
+    const n = bridgeCall(1, bridgeCaller(), data[0 .. off + 12], &out) orelse return Value{ .integer = -1 };
+    if (n != 4) return Value{ .integer = -1 };
+    return Value{ .integer = @intCast(replyU32(&out)) };
 }
 
 pub fn nativeSysWindowClose(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     if (args.len != 1 or args[0] != .integer) return error.InvalidArgs;
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .boolean = false };
-    const wm = ctx.wm orelse return Value{ .boolean = false };
+    if (active_win_ctx == null) return Value{ .boolean = false };
     const win_id = castToU32(args[0].integer) orelse return error.InvalidArgs;
-
-    wm.closeWindow(win_id);
-    return Value{ .boolean = true };
+    var out: [4]u8 = undefined;
+    return Value{ .boolean = bridgeU32(2, bridgeCaller(), win_id, &out) != null };
 }
 
 pub fn nativeSysWindowFocus(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     if (args.len != 1 or args[0] != .integer) return error.InvalidArgs;
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .boolean = false };
-    const wm = ctx.wm orelse return Value{ .boolean = false };
+    if (active_win_ctx == null) return Value{ .boolean = false };
     const win_id = castToU32(args[0].integer) orelse return error.InvalidArgs;
-
-    wm.focusWindow(win_id);
-    return Value{ .boolean = true };
+    var out: [4]u8 = undefined;
+    return Value{ .boolean = bridgeU32(3, bridgeCaller(), win_id, &out) != null };
 }
 
 pub fn nativeSysWindowDrawRect(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -158,20 +252,16 @@ pub fn nativeSysWindowDrawRect(vm_ptr: *anyopaque, args: []Value) anyerror!Value
         return error.InvalidArgs;
     }
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .nil = {} };
-    const wm = ctx.wm orelse return Value{ .nil = {} };
-
-    const win_id = castToU32(args[0].integer) orelse return error.InvalidArgs;
-    const idx = wm.findWindowIndex(win_id) orelse return Value{ .nil = {} };
-    const win = wm.windows[idx] orelse return Value{ .nil = {} };
-
-    const x = castToU32(args[1].integer) orelse return error.InvalidArgs;
-    const y = castToU32(args[2].integer) orelse return error.InvalidArgs;
-    const w = castToU32(args[3].integer) orelse return error.InvalidArgs;
-    const h = castToU32(args[4].integer) orelse return error.InvalidArgs;
-    const color = castToU32(args[5].integer) orelse return error.InvalidArgs;
-
-    win.surface.drawRect(x, y, w, h, color);
+    if (active_win_ctx == null) return Value{ .nil = {} };
+    var data: [24]u8 = undefined;
+    putU32(&data, 0, castToU32(args[0].integer) orelse return error.InvalidArgs);
+    putU32(&data, 4, castToU32(args[1].integer) orelse return error.InvalidArgs);
+    putU32(&data, 8, castToU32(args[2].integer) orelse return error.InvalidArgs);
+    putU32(&data, 12, castToU32(args[3].integer) orelse return error.InvalidArgs);
+    putU32(&data, 16, castToU32(args[4].integer) orelse return error.InvalidArgs);
+    putU32(&data, 20, castToU32(args[5].integer) orelse return error.InvalidArgs);
+    var out: [4]u8 = undefined;
+    _ = bridgeCall(4, bridgeCaller(), &data, &out);
     return Value{ .nil = {} };
 }
 
@@ -184,19 +274,17 @@ pub fn nativeSysWindowDrawString(vm_ptr: *anyopaque, args: []Value) anyerror!Val
         return error.InvalidArgs;
     }
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .nil = {} };
-    const wm = ctx.wm orelse return Value{ .nil = {} };
-
-    const win_id = castToU32(args[0].integer) orelse return error.InvalidArgs;
-    const idx = wm.findWindowIndex(win_id) orelse return Value{ .nil = {} };
-    const win = wm.windows[idx] orelse return Value{ .nil = {} };
-
-    const x = castToU32(args[1].integer) orelse return error.InvalidArgs;
-    const y = castToU32(args[2].integer) orelse return error.InvalidArgs;
-    const fg = castToU32(args[4].integer) orelse return error.InvalidArgs;
-    const bg = castToU32(args[5].integer) orelse return error.InvalidArgs;
-
-    win.surface.drawString(x, y, args[3].string, fg, bg);
+    if (active_win_ctx == null) return Value{ .nil = {} };
+    if (args[3].string.len + 20 > BRIDGE_MAX) return Value{ .nil = {} };
+    var data: [BRIDGE_MAX]u8 = undefined;
+    putU32(&data, 0, castToU32(args[0].integer) orelse return error.InvalidArgs);
+    putU32(&data, 4, castToU32(args[1].integer) orelse return error.InvalidArgs);
+    putU32(&data, 8, castToU32(args[2].integer) orelse return error.InvalidArgs);
+    putU32(&data, 12, castToU32(args[4].integer) orelse return error.InvalidArgs);
+    putU32(&data, 16, castToU32(args[5].integer) orelse return error.InvalidArgs);
+    @memcpy(data[20..][0..args[3].string.len], args[3].string);
+    var out: [4]u8 = undefined;
+    _ = bridgeCall(5, bridgeCaller(), data[0 .. 20 + args[3].string.len], &out);
     return Value{ .nil = {} };
 }
 
@@ -204,15 +292,10 @@ pub fn nativeSysWindowCommit(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     _ = args;
     if (!checkAuth(.framebuffer, cap_mod.Rights.WRITE)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .boolean = false };
-    const wm = ctx.wm orelse return Value{ .boolean = false };
-    const canvas = ctx.canvas orelse return Value{ .boolean = false };
-
-    wm.compose(canvas);
-    if (ctx.framebuffer) |fb| {
-        canvas.flush(fb);
-    }
-    return Value{ .boolean = true };
+    if (active_win_ctx == null) return Value{ .boolean = false };
+    var out: [1]u8 = undefined;
+    const n = bridgeCall(6, bridgeCaller(), "", &out) orelse return Value{ .boolean = false };
+    return Value{ .boolean = n == 1 and out[0] == 1 };
 }
 
 pub fn nativeSysCompositorFlush(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
@@ -223,12 +306,11 @@ pub fn nativeSysPointerRead(vm_ptr: *anyopaque, args: []Value) anyerror!Value {
     _ = vm_ptr;
     _ = args;
     if (!checkAuth(.framebuffer, cap_mod.Rights.READ)) return error.PermissionDenied;
-    const ctx = active_win_ctx orelse return Value{ .integer = -1 };
-    const ptr = ctx.pointer orelse return Value{ .integer = -1 };
-    const px: i64 = @as(u16, @bitCast(@as(i16, @truncate(ptr.x))));
-    const py: i64 = @as(u16, @bitCast(@as(i16, @truncate(ptr.y))));
-    const packed_coords = px | (py << 16);
-    return Value{ .integer = packed_coords };
+    if (active_win_ctx == null) return Value{ .integer = -1 };
+    var out: [4]u8 = undefined;
+    const n = bridgeCall(7, bridgeCaller(), "", &out) orelse return Value{ .integer = -1 };
+    if (n != 4) return Value{ .integer = -1 };
+    return Value{ .integer = @intCast(replyU32(&out)) };
 }
 
 test "window abi display ownership fails closed offline" {
